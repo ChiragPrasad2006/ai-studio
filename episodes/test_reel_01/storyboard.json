@@ -1,0 +1,63 @@
+{
+  "episode_id": "test_reel_01",
+  "title": "The 3:14 AM Notification",
+  "style": "horror",
+  "beats": [
+    {
+      "shot_index": 0,
+      "text": "At 3:14 AM, my phone buzzed with an alert sent from my own number.",
+      "instruct": "Low, tense, hushed male voice, slow deliberate pacing",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_000.png",
+      "i2v_prompt": "35mm horror cinema, dark bedroom, tight over-the-shoulder shot. Slow push-in toward Aarav's face as his eyes widen in shock, subtle handheld camera shake, cold blue smartphone light flickering softly across his skin, deep shadows, raw film grain, no readable text."
+    },
+    {
+      "shot_index": 1,
+      "text": "It only had four words: Don't look outside yet.",
+      "instruct": "Urgent quiet whisper, nervous tension",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_001.png",
+      "i2v_prompt": "35mm horror cinema, extreme close-up, cold blue light. Aarav slowly turns his head from the glowing phone toward the dark window off-camera, chest rising with a sharp anxious breath, shallow depth of field, subtle handheld drift, raw film grain."
+    },
+    {
+      "shot_index": 2,
+      "text": "Of course, I pulled the curtain back anyway.",
+      "instruct": "Curious, uneasy, quiet voice",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_002.png",
+      "i2v_prompt": "35mm horror cinema, medium shot, dark room. Aarav's hand slowly pulls the heavy grey curtain open wider, eerie golden-amber streetlight flooding across his hoodie and face as fine dust motes drift lazily in the light beam, smooth slow camera push."
+    },
+    {
+      "shot_index": 3,
+      "text": "Every streetlamp was frozen mid-flicker. Even the rain had stopped falling.",
+      "instruct": "Awestruck, quiet, eerie wonder",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_003.png",
+      "i2v_prompt": "35mm sci-fi horror cinema, wide window view at night. Smooth slow camera drift forward past the window ledge; thousands of glowing raindrops hang completely frozen motionless in mid-air while faint mist curls slowly around amber sodium streetlights, no text."
+    },
+    {
+      "shot_index": 4,
+      "text": "Except for one shadow... standing directly under my balcony.",
+      "instruct": "Growing dread, slow suspenseful pause",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_004.png",
+      "i2v_prompt": "35mm horror cinema, steep high-angle shot looking straight down onto wet empty asphalt. Slow dramatic zoom-in straight down toward the lone dark silhouette in a long coat; its head tilts slightly upward toward the camera as wet shadows glisten."
+    },
+    {
+      "shot_index": 5,
+      "text": "My phone buzzed a second time. A photo attached.",
+      "instruct": "Panicked, faster, breathless fear",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_005.png",
+      "i2v_prompt": "35mm horror cinema, tight medium shot, amber backlight and cold blue screen glow. Aarav stumbles half a step backward away from the window, rapid handheld micro-shake, looking down sharply at the glowing phone in his trembling hands."
+    },
+    {
+      "shot_index": 6,
+      "text": "It was a picture of me... taken from inside my own closet.",
+      "instruct": "Chilling, slow, terrified realization",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_006.png",
+      "i2v_prompt": "35mm horror cinema, claustrophobic POV from inside a dark slatted wooden closet. Camera creeps forward one inch through the dark wooden slats as Aarav across the dim room slowly freezes and begins turning his head toward the closet."
+    },
+    {
+      "shot_index": 7,
+      "text": "And the closet door behind me just clicked open.",
+      "instruct": "Deadpan chilling whisper, slow fade",
+      "ref_image": "D:/ai-studio/episodes/test_reel_01/keyframes_in/shot_007.png",
+      "i2v_prompt": "35mm horror cinema, low-angle shot behind Aarav's frozen profile. The dark wooden closet door behind him slowly creaks open wider revealing pitch-black darkness inside, camera pushing rapidly toward the dark gap as the room dims toward black."
+    }
+  ]
+}
