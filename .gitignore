@@ -245,3 +245,9 @@ __marimo__/
 !.env.example
 .DS_Store
 Thumbs.db
+
+# Nightly episode state, local inference and verification outputs
+/.cache/
+/episodes/*
+!/episodes/test_reel_01/
+/.kdenlive-mcp/

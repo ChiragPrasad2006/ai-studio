@@ -1,0 +1,346 @@
+from contextlib import nullcontext
+from hashlib import sha256
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from pipeline.publisher import PublisherAdapter
+from pipeline.supervised_ui import SupervisedUI, UIError, WindowsMCP
+
+
+def screen(*items, window="Gemini", handle=43):
+    rows = ["desktop", f'└── window "{window}"']
+    for index, item in enumerate(items):
+        if isinstance(item, tuple):
+            name, value = item
+            rows.append(
+                f'    ├── [#{index}] (100,150) edit "{name}"  [action: fill]  [value:"{value}"]'
+            )
+        else:
+            rows.append(
+                f'    ├── [#{index}] (100,150) button "{item}"  [action: click]'
+            )
+    return (
+        f"Focused Window:\nName Depth Status Width Height Handle\n-----\n"
+        f"{window} 0 Maximized 1920 1080 {handle}\n\nOpened Windows:\n"
+        f"UI Tree:\n" + "\n".join(rows)
+    )
+
+
+def desktop_mock(*frames, window="Gemini"):
+    ctx = Mock()
+    queue = iter(frames)
+    calls = []
+
+    def call(name, **args):
+        calls.append((name, args))
+        if name == "ControlStatus":
+            return {"state": "ai"}
+        if name == "Snapshot":
+            return next(queue)
+        if name == "Type":
+            return "Typed text"
+        return "Single left clicked at (100,150)."
+
+    return SupervisedUI(ctx, window, call), calls
+
+
+def test_action_uses_fresh_label_and_verifies():
+    ui, calls = desktop_mock(
+        screen("Send message"), screen("Other", "Send message"), screen("Stop response")
+    )
+    ui.snapshot()
+    ui.click("Send message", lambda view: "Stop response" in view.text)
+    assert [name for name, _ in calls] == [
+        "ControlStatus",
+        "Snapshot",
+        "ControlStatus",
+        "Snapshot",
+        "Click",
+        "ControlStatus",
+        "Snapshot",
+    ]
+    assert calls[4][1] == {"label": 1}
+    assert ui.ctx.check.call_count >= len(calls)
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        screen("Send message", "CAPTCHA"),
+        screen("Sign in"),
+        screen("2FA"),
+        screen("Send message", "Send message"),
+        screen("Send message", window="Instagram"),
+        screen("Send message") + '\n└── window "Unknown"',
+        screen("Send message") + "\n\nTree truncated",
+    ],
+)
+def test_unsafe_target_aborts_before_input(frame):
+    ui, calls = desktop_mock(frame)
+    with pytest.raises(UIError):
+        ui.click("Send message", lambda view: True)
+    assert [name for name, _ in calls] == ["ControlStatus", "Snapshot"]
+
+
+def test_no_replay_on_changed_window():
+    ui, calls = desktop_mock(screen("Send message"), screen("Stop response", handle=41))
+    with pytest.raises(UIError):
+        ui.click("Send message", lambda view: True)
+    assert sum(name == "Click" for name, _ in calls) == 1
+
+
+def test_kill_checked_between_snapshot_and_action():
+    ui, calls = desktop_mock(screen("Send message"))
+    ui.ctx.check.side_effect = [None, None, RuntimeError("kill")]
+    with pytest.raises(RuntimeError, match="kill"):
+        ui.click("Send message", lambda view: True)
+    assert calls[-1][0] == "Snapshot"
+
+
+def test_type_readback_required():
+    ui, calls = desktop_mock(
+        screen(("Ask Gemini", "")), screen(("Ask Gemini", "wrong"))
+    )
+    with pytest.raises(UIError):
+        ui.type("Ask Gemini", "prompt")
+    assert calls[2] == (
+        "Type",
+        {"label": 0, "clear": True, "press_enter": False, "text": "prompt"},
+    )
+
+
+def test_mcp_discovery_and_no_retry_on_timeout():
+    ctx = Mock()
+    ctx.remaining.return_value = 200
+    methods = []
+
+    def handle(request):
+        import json
+
+        body = json.loads(request.content)
+        methods.append(body["method"])
+        if methods[-1] == "notifications/initialized":
+            return httpx.Response(202)
+        if methods[-1] == "initialize":
+            result = {"protocolVersion": "2025-06-18"}
+        elif methods[-1] == "tools/list":
+            result = {
+                "tools": [
+                    {
+                        "name": name,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"label": {"type": "integer"}},
+                        },
+                    }
+                    for name in (
+                        "Click",
+                        "Snapshot",
+                        "Type",
+                        "ControlStatus",
+                        "Clipboard",
+                    )
+                ]
+            }
+        else:
+            raise httpx.ReadTimeout("unverified click")
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": body["id"], "result": result}
+        )
+
+    with httpx.Client(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(handle)
+    ) as client:
+        mcp = WindowsMCP(ctx, client)
+        mcp.start()
+        with pytest.raises(UIError):
+            mcp.call("Click", label="wrong")
+        with pytest.raises(UIError):
+            mcp.call("Click", label=1)
+        assert methods.count("tools/call") == 1
+
+
+def test_publisher_rejects_changed_media(tmp_path):
+    video = tmp_path / "episode.mp4"
+    video.write_bytes(b"other")
+    adapter = PublisherAdapter(Mock(), expected_sha256=sha256(b"approved").hexdigest())
+    with pytest.raises(UIError, match="digest"):
+        adapter.publish("youtube", video, SimpleNamespace())
+
+
+def test_taskbar_buttons_unreachable():
+    frame = screen("Other").replace("└── window", "├── window")
+    frame += '\n└── window "Taskbar"\n    └── [#9] (12,120) button "Send message"  [action: click]'
+    ui, calls = desktop_mock(frame)
+    with pytest.raises(UIError):
+        ui.click("Send message", lambda view: True)
+    assert calls[-1][0] == "Snapshot"
+
+
+def test_download_guard_rejects_ambiguous_or_old_response():
+    from pipeline.stages.stage_gemini_assets import image_ready, DOWNLOAD
+    from pipeline.supervised_ui import Snapshot
+
+    old = screen(DOWNLOAD) + '\n    └── text "marker"'
+    assert not image_ready(Snapshot(old, "Gemini"), "marker")
+    with pytest.raises(UIError):
+        image_ready(Snapshot(screen(DOWNLOAD, DOWNLOAD), "Gemini"), "marker")
+    response = screen(DOWNLOAD).replace(
+        "    ├── [#0]",
+        '    └── group "Response"\n        ├── text "marker"\n        └── [#0]',
+    )
+    assert image_ready(Snapshot(response, "Gemini"), "marker")
+
+
+def test_gemini_selector_abort(monkeypatch):
+    from pipeline.stages.stage_gemini_script import GeminiUIAdapter, NEON
+
+    ui, calls = desktop_mock(
+        screen("Choose model"), screen("Choose model"), screen("Other model")
+    )
+    diagnostic = Mock()
+    monkeypatch.setattr(ui, "diagnostic", diagnostic)
+    with pytest.raises(UIError):
+        GeminiUIAdapter(ui).select(NEON)
+    diagnostic.assert_called_once()
+    assert sum(name == "Click" for name, _ in calls) == 1
+
+
+def test_gemini_script_and_assets(tmp_path, monkeypatch):
+    import json
+    from PIL import Image
+    from pipeline.schemas import Topic
+    from pipeline.stages import (
+        stage_gemini_assets as assets,
+        stage_gemini_script as script,
+    )
+
+    ep = SimpleNamespace(
+        topics_verified=[
+            Topic(
+                title="Story",
+                summary="Summary",
+                primary_sources=["https://example.org"],
+            )
+        ]
+    )
+    ctx = Mock(folder=tmp_path)
+    ctx.remaining.return_value = 120
+    ctx.post.return_value = {
+        "profile_id": script.PROFILE,
+        "llama_status": {"running": True, "base_url": "http://localhost:8081"},
+    }
+    data = {
+        "selected_topic": "Story",
+        "characters": ["Cast"],
+        "scenes": [
+            {
+                "idx": i,
+                "phase": "Arrival",
+                "bg_prompt": "Room",
+                "image_prompt": "Pose",
+                "motion_prompt": "Pan",
+                "voice_line": "[gasp] Hello",
+            }
+            for i in (1, 2)
+        ],
+        "publish_metadata": {"title": "Title", "hashtags": ["#story"]},
+    }
+    gemini = Mock()
+    gemini.script.side_effect = lambda prompt: (
+        prompt.split()[4] + "\n" + json.dumps(data)
+    )
+    monkeypatch.setattr(script.GeminiUIAdapter, "open", lambda _: nullcontext(gemini))
+    script.run(ctx, ep)
+    assert ep.selected_topic == "Story"
+    gemini.ui.snapshot.return_value.text = {ep.gemini_marker}
+    generated = []
+
+    def generate(adapter, target, prompt):
+        generated.append(target.name)
+        Image.new("RGB", (720, 1280)).save(target)
+
+    monkeypatch.setattr(assets, "generate", generate)
+    assets.run(ctx, ep)
+    assert generated == [
+        "characters.png",
+        "bg_001.png",
+        "keyframe_001.png",
+        "keyframe_002.png",
+    ]
+    assert ep.scenes[0].bg_path == ep.scenes[1].bg_path
+    assert assets.image_valid(tmp_path / ep.character_sheet)
+    (tmp_path / ep.character_sheet).write_bytes(b"invalid")
+    assert not assets.image_valid(tmp_path / ep.character_sheet)
+
+
+def test_qwen_repair_is_local_and_schema_checked(monkeypatch):
+    from pipeline.stages import stage_gemini_script as script
+
+    ctx = Mock()
+    ctx.remaining.return_value = 20
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=None)
+    monkeypatch.setattr(script.httpx, "Client", lambda **kw: client)
+    with pytest.raises(UIError):
+        script.parse_script(ctx, "malformed", "https://example.org:8081")
+    client.post.assert_not_called()
+    client.post.return_value.json.return_value = {
+        "choices": [{"message": {"content": "{}"}}]
+    }
+    with pytest.raises(UIError):
+        script.parse_script(ctx, "malformed", "http://127.0.0.1:8081")
+    body = client.post.call_args.kwargs["json"]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["response_format"]["schema"] == script.Script.model_json_schema()
+
+
+@pytest.mark.parametrize("platform", ["youtube", "instagram"])
+def test_publisher_supervised_forms(tmp_path, monkeypatch, platform):
+    from pipeline import publisher
+
+    video = tmp_path / "episode.mp4"
+    video.write_bytes(b"approved")
+    metadata = SimpleNamespace(title="Title", description="Text", hashtags=["#short"])
+    window = "YouTube Studio" if platform == "youtube" else "Instagram"
+    if platform == "youtube":
+        fields = [("Title", "Title"), ("Description", "Text #short")]
+        button, confirmation = "Publish", "Video published"
+    else:
+        fields = [("Write a caption", "Title Text #short")]
+        button, confirmation = "Share", "Your reel has been shared"
+
+    def form(n):
+        values = [
+            (name, value if i < n else "") for i, (name, value) in enumerate(fields)
+        ]
+        return screen(video.name, *values, "Public", button, window=window).replace(
+            '"Public"  [action: click]', '"Public"  [action: click]  [selected]'
+        )
+
+    frames = [form(0)] * (2 if platform == "youtube" else 1)
+    for index in range(len(fields)):
+        frames += [form(index), form(index + 1)]
+    frames += [form(len(fields)), screen(confirmation, window=window)]
+    ui, calls = desktop_mock(*frames, window=window)
+    monkeypatch.setattr(publisher, "desktop", lambda *args: nullcontext(ui))
+    adapter = PublisherAdapter(ui.ctx, expected_sha256=sha256(b"approved").hexdigest())
+    adapter.publish(platform, video, metadata)
+    assert sum(name == "Click" for name, _ in calls) == 1
+
+
+def test_mcp_091_desktop_indentation():
+    from pipeline.supervised_ui import Snapshot
+
+    tree = (
+        screen("Send message")
+        .replace("desktop\n", "desktop\n    ")
+        .replace("\n    ├── [", "\n        ├── [")
+    )
+    assert Snapshot(tree, "Gemini").find("Send message").label == 0
+    with pytest.raises(UIError):
+        Snapshot(tree + '\n        └── window "Other"', "Gemini")
