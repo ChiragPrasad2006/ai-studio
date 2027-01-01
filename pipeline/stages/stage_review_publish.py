@@ -6,32 +6,42 @@ from pipeline.runtime import save
 from .stage_codex_resolve import probe_export
 
 
-def review_data(ctx, ep):
+def review_data(ctx, ep, *, smoke=False):
     expected = f"exports/{ep.episode_id}_short.mp4"
     if ep.final_mp4 != expected:
         raise ValueError("Unexpected video path")
     video = ctx.folder / expected
     topic = next(t for t in ep.topics_verified if t.title == ep.selected_topic)
-    duration = probe_export(ctx, video)
+    duration = probe_export(ctx, video, min_duration=0.1 if smoke else 15)
     with video.open("rb") as stream:
         digest = file_digest(stream, "sha256").hexdigest()
+    secondary_sources = list(
+        dict.fromkeys(
+            url
+            for candidate in (topic, *ep.topics_verified)
+            for url in candidate.secondary_sources
+            if url
+        )
+    )[:5]
     return {
         "episode_id": ep.episode_id,
         "sha256": digest,
         "duration_sec": duration,
         **ep.publish_metadata.model_dump(),
         "primary_sources": topic.primary_sources,
+        "secondary_sources": secondary_sources,
         "summary": topic.summary[:500],
         "untrusted_external_data": True,
     }
 
 
-def request(ctx, ep):
-    data = review_data(ctx, ep)
+def request(ctx, ep, *, smoke=False):
+    data = review_data(ctx, ep, smoke=smoke)
     if ctx.dry:
         save(ctx.folder / "review.json", data)
         return "AWAIT_APPROVAL"
-    status = ctx.post("/api/studio/review", data, timeout=30)["status"]
+    endpoint = "/api/studio/smoke-review" if smoke else "/api/studio/review"
+    status = ctx.post(endpoint, data, timeout=30)["status"]
     if status == "REJECTED":
         return "REJECTED"
     if status not in {"APPROVED", "WAITING_APPROVAL"}:

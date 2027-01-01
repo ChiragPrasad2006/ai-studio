@@ -1,0 +1,212 @@
+# Rotating discovery seed bank for Stage 1 (stage_research.py).
+# Nightly runs track used seed IDs in episodes/history.json and wrap around
+# once every seed in the active lane has been used.
+# Default lane: verified_case (override via --lane or STUDIO_STORY_LANE).
+
+default_lane: verified_case
+
+lanes:
+  verified_case:
+    - id: vc-law-01
+      category: bizarre_law
+      prompt: >-
+        Find 5 distinct, bizarre real-world municipal or national laws that are
+        still on the books or were repealed after a surprising incident, each
+        with a specific jurisdiction, year, and documented enforcement or repeal
+        outcome. Provide one self-contained claim per story. Avoid personal
+        identifiers of private individuals.
+    - id: vc-law-02
+      category: bizarre_law
+      prompt: >-
+        Find 5 distinct cases where an unusual local ordinance, zoning rule, or
+        tax loophole produced an unexpected legal ruling or public dispute.
+        Give the city or country, year, rule involved, and concrete outcome,
+        one self-contained claim per story. Avoid private personal identifiers.
+    - id: vc-law-03
+      category: bizarre_law
+      prompt: >-
+        Find 5 distinct historical or modern bans on everyday objects, games,
+        foods, or imports that triggered an absurd workaround or repeal. Cite
+        the jurisdiction, exact item, timeframe, and reversal or outcome, one
+        self-contained claim per story. Avoid private personal identifiers.
+    - id: vc-surv-01
+      category: survival
+      prompt: >-
+        Find 5 distinct, documented real-world survival stories where someone
+        survived extreme isolation at sea, in a desert, or underground for days
+        or weeks using an unexpected technique or object. Include place, year,
+        duration, and rescue outcome, one self-contained claim per story.
+    - id: vc-surv-02
+      category: survival
+      prompt: >-
+        Find 5 distinct historical aviation, maritime, or polar expedition
+        survival cases with verified rescue reports and a counterintuitive
+        decision that kept survivors alive. Include year, location, count of
+        survivors, and outcome, one self-contained claim per story.
+    - id: vc-surv-03
+      category: survival
+      prompt: >-
+        Find 5 distinct documented cases of workers, miners, or hikers rescued
+        after an unlikely communications breakthrough or accidental discovery
+        revealed their location. Include year, region, elapsed time, and rescue
+        method, one self-contained claim per story.
+    - id: vc-disp-01
+      category: disappearance
+      prompt: >-
+        Find 5 distinct, well-documented unsolved disappearances of historic
+        vessels, aircraft, or lighthouse/expedition crews where investigators
+        recovered physical logs or wreckage clues. Include name, year, location,
+        and last verified evidence, one self-contained claim per story.
+    - id: vc-disp-02
+      category: disappearance
+      prompt: >-
+        Find 5 distinct documented historical disappearances or cold cases that
+        later turned up an unexpected verified physical clue decades afterward,
+        such as a recovered message, wreckage site, or archival record. Include
+        year, location, and clue found, one self-contained claim per story.
+    - id: vc-disp-03
+      category: disappearance
+      prompt: >-
+        Find 5 distinct public unsolved disappearance cases involving famous
+        artworks, royal treasures, scientific artifacts, or entire ghost-town
+        settlements recorded in museum, archive, or government reports. Give
+        place, year, and documented mystery, one self-contained claim per story.
+    - id: vc-heist-01
+      category: art_heist
+      prompt: >-
+        Find 5 distinct museum or gallery art heists involving an audacious
+        disguise, hidden blueprint, or absurdly simple escape, with verifiable
+        reporting on the museum, year, missing work, and whether it was
+        recovered. One self-contained claim per story.
+    - id: vc-heist-02
+      category: art_heist
+      prompt: >-
+        Find 5 distinct historical thefts of rare books, manuscripts, jewels,
+        or museum fossils where a minor clerical mistake or bizarre recovery
+        exposed the crime. Include institution, year, item, and outcome, one
+        self-contained claim per story.
+    - id: vc-heist-03
+      category: art_heist
+      prompt: >-
+        Find 5 distinct art forgery scandals exposed by modern forensic science,
+        pigment chemistry, or an anachronistic detail in the painting or
+        provenance record. Include museum or market context, year exposed, and
+        verifiable finding, one self-contained claim per story.
+    - id: vc-disp-case-01
+      category: court_consumer_dispute
+      prompt: >-
+        Find 5 distinct, bizarre real-world consumer or contract disputes
+        covered by public reporting or court summaries where fine print, a
+        promotional giveaway, or a pricing typo triggered an unexpected payout
+        or ruling. Avoid private personal identifiers. One self-contained claim
+        per story.
+    - id: vc-disp-case-02
+      category: court_consumer_dispute
+      prompt: >-
+        Find 5 distinct real landlord-tenant, HOA, airline compensation, or
+        warranty disputes with public reporting where an overlooked statute or
+        unusual evidence overturned the expected result. Include jurisdiction,
+        amount or stake, and outcome. Avoid private personal identifiers.
+    - id: vc-disp-case-03
+      category: court_consumer_dispute
+      prompt: >-
+        Find 5 distinct corporate trademark, copyright, or product-naming court
+        disputes with surprising public outcomes, such as a tiny business
+        beating a giant brand or an unexpected legal definition deciding the
+        case. Include year, jurisdiction, and outcome, one claim per story.
+
+  original_format:
+    - id: of-town-01
+      category: in_this_town
+      prompt: >-
+        Find 5 distinct trending micro-fiction hooks or folklore premises about
+        a town governed by a single absurd social rule that escalates in 3
+        beats. Focus on premise structure and tension pacing, one concise
+        reference per item.
+    - id: of-town-02
+      category: in_this_town
+      prompt: >-
+        Find 5 distinct creative writing or short-film premises where a normal
+        public utility (clocks, streetlights, bus stops, crosswalks, bells)
+        enforces one strange community rule with escalating consequences. One
+        premise reference per item.
+    - id: of-town-03
+      category: in_this_town
+      prompt: >-
+        Find 5 distinct absurd small-town satire or urban-legend concepts built
+        around a harmless-sounding curfew, parade, or neighbor bylaw that hides
+        a twist in the final beat. One concise reference per item.
+    - id: of-town-04
+      category: in_this_town
+      prompt: >-
+        Find 5 distinct speculative-fiction hook ideas where every resident in
+        a fictional district pays rent, trades favors, or measures status using
+        an unusual everyday object or habit. One concise reference per item.
+    - id: of-town-05
+      category: in_this_town
+      prompt: >-
+        Find 5 distinct comedic world-building premises about a fictional town
+        festival, lottery, or weather ritual whose rules escalate absurdly by
+        the third beat. One concise reference per item.
+    - id: of-night-01
+      category: night_shift_horror
+      prompt: >-
+        Find 5 distinct trending "night shift rules" micro-horror story hooks
+        set in quiet workplaces (convenience store, diner, hotel lobby, parking
+        booth, archive) with eerie rule-based suspense. Focus on hook mechanics,
+        one premise per item.
+    - id: of-night-02
+      category: night_shift_horror
+      prompt: >-
+        Find 5 distinct analog-horror or late-night broadcast tropes (security
+        monitors, intercom chimes, elevator logs, PA announcements) that work
+        well in 25-45 second vertical shorts. One concise reference per item.
+    - id: of-night-03
+      category: night_shift_horror
+      prompt: >-
+        Find 5 distinct unsettling workplace-instruction horror premises where
+        Rule #3 contradicts Rule #1 and builds toward a quiet final twist. Focus
+        on structure, not verbatim story copying. One reference per item.
+    - id: of-night-04
+      category: night_shift_horror
+      prompt: >-
+        Find 5 distinct transit or commuter micro-horror premises (last subway
+        car, closed station platform, overnight ferry, empty airport gate) that
+        establish dread in the first two seconds. One reference per item.
+    - id: of-night-05
+      category: night_shift_horror
+      prompt: >-
+        Find 5 distinct uncanny archival or library night-watch premises where
+        routine inventory checklists slowly reveal something impossible. Focus
+        on pacing cues and premise structure, one reference per item.
+    - id: of-mascot-01
+      category: deadpan_mascot_explainer
+      prompt: >-
+        Find 5 distinct counterintuitive everyday-science or engineering facts
+        that fit a 30-second deadpan mascot explainer (why ordinary objects are
+        shaped weirdly, optical illusions, hidden safety marks). One concise
+        reference per item.
+    - id: of-mascot-02
+      category: deadpan_mascot_explainer
+      prompt: >-
+        Find 5 distinct bizarre historical product accidents or unintended
+        inventions explained quickly with a deadpan punchline structure. Focus
+        on the setup-twist hook, one concise reference per item.
+    - id: of-mascot-03
+      category: deadpan_mascot_explainer
+      prompt: >-
+        Find 5 distinct surprising animal-behavior or deep-sea biology facts
+        suitable for a dry, deadpan animated mascot host delivering a 3-beat
+        reveal. One concise reference per item.
+    - id: of-mascot-04
+      category: deadpan_mascot_explainer
+      prompt: >-
+        Find 5 distinct weird map, time-zone, calendar, or measurement quirks
+        that make people pause and re-watch a 30-second explainer short. One
+        concise reference per item.
+    - id: of-mascot-05
+      category: deadpan_mascot_explainer
+      prompt: >-
+        Find 5 distinct obscure aviation, space-mission, or infrastructure
+        design quirks with an instantly visual first frame suited to a deadpan
+        mascot explainer. One concise reference per item.

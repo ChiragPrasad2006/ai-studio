@@ -112,9 +112,19 @@ def generate(folder, lines):
     print(backend)
 
 
-def captions(folder, indices):
+def captions(folder, indices, initial_prompt=None):
     from workers import tts_worker as tts
 
+    if initial_prompt is None:
+        prompt_file = folder / "whisper_prompt.txt"
+        if prompt_file.is_file():
+            initial_prompt = prompt_file.read_text(encoding="utf-8").strip() or None
+        elif isinstance(indices, dict):
+            cleaned = [
+                " ".join(CUE.sub(" ", str(text)).split())
+                for text in indices.values()
+            ]
+            initial_prompt = " ".join(part for part in cleaned if part) or None
     audio = bytearray()
     rate = None
     for idx in indices:
@@ -125,8 +135,9 @@ def captions(folder, indices):
             audio.extend(source.readframes(source.getnframes()))
     narration = folder / "narration.wav"
     write_wav(narration, rate, audio)
+    whisper_kwargs = {"initial_prompt": initial_prompt} if initial_prompt else {}
     timing = tts._run_faster_whisper_word_timings(
-        narration, folder / "captions.srt", folder / "timings.json"
+        narration, folder / "captions.srt", folder / "timings.json", **whisper_kwargs
     )
     cues = []
     end = 0.0

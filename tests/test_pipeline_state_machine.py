@@ -74,7 +74,7 @@ def test_deadline_and_release(tmp_path, monkeypatch):
     ctx.report = Mock()
     lease = ctx.gpu.lease = Mock()
 
-    def expire(*args):
+    def expire(*args, **kwargs):
         clock[0] = deadline.target
         ctx.check()
 
@@ -228,10 +228,11 @@ def test_research_primary_verification_and_history(tmp_path):
     ]
     ep = SimpleNamespace(episode_id="ep")
     research.run(ctx, ep)
-    assert [t.title for t in ep.topics_verified] == ["New", "Quote"]
-    assert ep.topics_verified[0].untrusted_external_data is True
-    assert ep.topics_verified[0].caveats == ["One source"]
-    assert ep.topics_verified[0].unverified_citations == ["RFC 123"]
+    assert [t.title for t in ep.topics_verified] == ["Quote", "New"]
+    assert all(t.corroboration_tier == "primary" for t in ep.topics_verified)
+    assert ep.topics_verified[1].untrusted_external_data is True
+    assert ep.topics_verified[1].caveats == ["One source"]
+    assert ep.topics_verified[1].unverified_citations == ["RFC 123"]
 
 
 @pytest.mark.parametrize("route", ["codex", "timeout", "nonquota", "helium", "double_failure"])
@@ -345,6 +346,142 @@ def test_kdenlive_editor_failover(tmp_path, monkeypatch, route):
         resolve.probe_export(ctx, tmp_path / ep.final_mp4)
 
 
+def test_is_quota_failure_matches_codex_usage_limit():
+    from pipeline.runtime import CommandFailed
+    from pipeline.stages.agy_editor import is_quota_failure
+
+    assert is_quota_failure(
+        CommandFailed(
+            "codex",
+            1,
+            stderr="ERROR: You\u2019ve hit your usage limit. Upgrade to Pro or try again at 4:58 AM.",
+        )
+    )
+    assert is_quota_failure(CommandFailed("codex", 1, stderr="usage limit reached"))
+    assert is_quota_failure(CommandFailed("codex", 1, stderr="insufficient_quota"))
+    assert not is_quota_failure(CommandFailed("codex", 1, stderr="MCP failed to start"))
+    assert not is_quota_failure(CommandFailed("codex", 0, stderr="hit your usage limit"))
+
+
+def test_fallback_fill_crop_has_no_pillarbox(tmp_path):
+    import subprocess
+    import numpy as np
+    from PIL import Image
+
+    assert "force_original_aspect_ratio=increase" in resolve.FILL_CROP_FILTER
+    assert "crop=1080:1920" in resolve.FILL_CROP_FILTER
+    assert "pad=" not in resolve.FILL_CROP_FILTER
+
+    clip = tmp_path / "clips/s001.mp4"
+    audio = tmp_path / "audio/narration.wav"
+    srt = tmp_path / "audio/words.srt"
+    work = tmp_path / "work"
+    for d in (clip.parent, audio.parent, work):
+        d.mkdir(parents=True)
+    srt.write_text("1\n00:00:00,000 --> 00:00:00,200\nHello\n", encoding="utf-8")
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=0x2266cc:s=704x1280:r=24:d=0.25",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "0.25", str(audio),
+        ],
+        check=True,
+    )
+
+    commands = []
+
+    def run_cmd(argv, cwd=None):
+        commands.append([str(a) for a in argv])
+        subprocess.run([str(a) for a in argv], cwd=cwd, check=True)
+
+    ctx = SimpleNamespace(folder=tmp_path, run=run_cmd)
+    ep = SimpleNamespace(scenes=[SimpleNamespace(duration_sec=0.25)])
+    target = work / "fallback.mp4"
+    resolve.assemble_fallback(ctx, ep, [clip], work, target)
+    vf = commands[0][commands[0].index("-vf") + 1]
+    import re
+
+    assert "force_original_aspect_ratio=increase" in vf
+    assert "crop=1080:1920" in vf
+    assert not re.search(r"(?:^|,)pad=", vf)
+
+    frame = work / "frame.png"
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-ss", "0.05", "-i", str(target), "-frames:v", "1", str(frame),
+        ],
+        check=True,
+    )
+    with Image.open(frame) as img:
+        assert img.size == (1080, 1920)
+        arr = np.array(img)
+    assert arr[:, 0].mean() > 20
+    assert arr[:, -1].mean() > 20
+    assert arr[0].mean() > 20
+    assert arr[-1].mean() > 20
+
+
+def test_review_data_forwards_deduped_secondary_sources(tmp_path, monkeypatch):
+    from pipeline.schemas import Metadata, Topic
+
+    video = tmp_path / "exports/ep_sec_short.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"mp4bytes")
+    monkeypatch.setattr(review, "probe_export", lambda *args, **kw: 20.0)
+    ep = SimpleNamespace(
+        episode_id="ep_sec",
+        final_mp4="exports/ep_sec_short.mp4",
+        selected_topic="Story A",
+        publish_metadata=Metadata(title="Title", hashtags=["#short"], description="desc"),
+        topics_verified=[
+            Topic(
+                title="Story B",
+                summary="Other",
+                corroboration_tier="secondary_multi",
+                verified_quotes=3,
+                distinct_domains=2,
+                primary_sources=[],
+                secondary_sources=[
+                    "https://news.example/b",
+                    "https://news.example/a",
+                    "https://news.example/c",
+                    "https://news.example/d",
+                ],
+            ),
+            Topic(
+                title="Story A",
+                summary="Selected",
+                corroboration_tier="secondary_multi",
+                verified_quotes=4,
+                distinct_domains=2,
+                primary_sources=[],
+                secondary_sources=[
+                    "https://news.example/a",
+                    "https://news.example/e",
+                    "https://news.example/f",
+                ],
+            ),
+        ],
+    )
+    data = review.review_data(SimpleNamespace(folder=tmp_path), ep)
+    assert data["primary_sources"] == []
+    assert data["secondary_sources"] == [
+        "https://news.example/a",
+        "https://news.example/e",
+        "https://news.example/f",
+        "https://news.example/b",
+        "https://news.example/c",
+    ]
+
+
 def test_register_pinned_and_paused():
     import hashlib
 
@@ -415,6 +552,9 @@ def test_unload_acquires_lease_before_nvml(tmp_path, monkeypatch):
 
 def test_live_contract_with_offline_adapters(tmp_path, monkeypatch):
     """Exercise dispatch, UI parsing, release order and review across one episode."""
+    seed_copy = tmp_path / "config/story_seeds.yaml"
+    seed_copy.parent.mkdir(parents=True)
+    seed_copy.write_bytes((runner.ROOT / "config/story_seeds.yaml").read_bytes())
     ctx = Runtime(tmp_path, tmp_path, runner.ManualLimit())
     ctx.check = Mock()
     ctx.gpu = Mock()
@@ -475,7 +615,7 @@ def test_live_contract_with_offline_adapters(tmp_path, monkeypatch):
     )
 
     def fixture(stage):
-        def fake(ctx, ep):
+        def fake(ctx, ep, **kwargs):
             events.append(stage)
             runner.dry_run.produce(ctx, ep, stage)
 
@@ -498,6 +638,469 @@ def test_live_contract_with_offline_adapters(tmp_path, monkeypatch):
     ]
     assert load(tmp_path / "episode.json").stage == "AWAIT_APPROVAL"
     adapter.assert_not_called()
+
+
+def test_start_worker_accepts_approved_fallback_only():
+    calls = []
+
+    def post(path, payload, **kwargs):
+        calls.append((path, payload))
+        return {
+            "profile_id": "qwen35_9b_q8_86k",
+            "fallback_from": research.PROFILE,
+            "fallback_reason": "insufficient RAM",
+            "llama_status": {"running": True, "base_url": "http://127.0.0.1:8081"},
+        }
+
+    research.start_worker(SimpleNamespace(post=post))
+    assert calls == [
+        ("/api/models/switch", {"profile_id": research.PROFILE, "allow_fallback": True})
+    ]
+
+    bad_ctx = SimpleNamespace(
+        post=lambda *args, **kwargs: {
+            "profile_id": "unapproved_profile",
+            "fallback_from": research.PROFILE,
+            "llama_status": {"running": True},
+        }
+    )
+    with pytest.raises(RuntimeError, match="unavailable"):
+        research.start_worker(bad_ctx)
+
+
+def test_secondary_multi_passes_on_primary_403_case(tmp_path):
+    ctx = Mock(folder=tmp_path / "episode", root=runner.ROOT)
+    ctx.post.side_effect = [
+        {"profile_id": research.PROFILE, "llama_status": {"running": True}},
+        {
+            "claims": [
+                {
+                    "claim": "Tenant won deposit dispute using ChatGPT",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://uk.news.yahoo.com/story"],
+                }
+            ]
+        },
+        {
+            "verdict": "FAST",
+            "primary_sources": [],
+            "strongest_point": "Multiple reports describe the AI-assisted deposit win.",
+            "caveats": [
+                "Could not fetch https://www.nysenate.gov/legislation/laws/GOB/7-108 (HTTP 403 error)."
+            ],
+            "claims": [
+                {
+                    "claim": "Quote 1",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://uk.news.yahoo.com/man-sued"],
+                },
+                {
+                    "claim": "Quote 2",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://hopefuel.ai/stories/ail-000031/"],
+                },
+                {
+                    "claim": "Quote 3",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://hopefuel.ai/stories/ail-000031/"],
+                },
+                {
+                    "claim": "Quote 4",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://scoop.upworthy.com/tenant-chatgpt"],
+                },
+                {
+                    "claim": "Quote 5",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://scoop.upworthy.com/tenant-chatgpt"],
+                },
+            ],
+        },
+    ]
+    ep = Episode(
+        episode_id="ep-403",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    research.run(ctx, ep)
+    assert len(ep.topics_verified) == 1
+    topic = ep.topics_verified[0]
+    assert topic.corroboration_tier == "secondary_multi"
+    assert topic.primary_sources == []
+    assert topic.verified_quotes == 5
+    assert topic.distinct_domains == 3
+    assert topic.untrusted_external_data is True
+
+
+def test_single_domain_secondary_rejected_and_logged(tmp_path):
+    from pipeline.runtime import StageError
+
+    ep_dir = tmp_path / "ep-single"
+    ep_dir.mkdir()
+    ctx = Runtime(runner.ROOT, ep_dir, runner.ManualLimit())
+    ctx.check = Mock()
+    ctx.gpu = Mock()
+    reported = []
+    ctx.report = reported.append
+
+    def post(path, payload, **kwargs):
+        if path == "/api/models/switch":
+            return {"profile_id": research.PROFILE, "llama_status": {"running": True}}
+        if path == "/api/research/brief":
+            return {"key_findings": ["Single domain story"]}
+        return {
+            "verdict": "FAST",
+            "primary_sources": [],
+            "claims": [
+                {
+                    "claim": f"Q{i}",
+                    "verdict": "VERIFIED",
+                    "source_urls": [f"https://{host}/post-{i}"],
+                }
+                for i, host in enumerate(("example.com", "www.example.com", "example.com"), 1)
+            ],
+        }
+
+    ctx.post = post
+    ep = Episode(
+        episode_id="ep-single",
+        created_at_ist=runner.now(),
+        deadline_ist=ctx.deadline.target,
+    )
+    with pytest.raises(StageError) as exc_info:
+        runner.drive(ctx, ep, stop_after="RESEARCH_DONE")
+    assert exc_info.value.code == "NO_CORROBORATED_STORIES"
+    assert exc_info.value.stage == "RESEARCH_DONE"
+    saved = load(ep_dir / "episode.json")
+    assert saved.stage == "FAILED"
+    assert saved.reason_code == "NO_CORROBORATED_STORIES"
+    assert saved.errors == ["RESEARCH_DONE: NO_CORROBORATED_STORIES"]
+    assert reported and "NO_CORROBORATED_STORIES" in reported[0]
+    assert "Single domain story" not in reported[0]
+
+
+def test_primary_403_only_reason_code(tmp_path):
+    from pipeline.runtime import StageError
+
+    ctx = Mock(folder=tmp_path / "episode", root=runner.ROOT)
+    ctx.post.side_effect = [
+        {"profile_id": research.PROFILE, "llama_status": {"running": True}},
+        {"key_findings": ["Blocked primary statute story"]},
+        {
+            "verdict": "FAST",
+            "primary_sources": [],
+            "caveats": ["Primary source returned HTTP 403"],
+            "claims": [
+                {
+                    "claim": "Only one quote",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://news.example/article"],
+                }
+            ],
+        },
+    ]
+    ep = Episode(
+        episode_id="ep-blocked",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    with pytest.raises(StageError) as exc_info:
+        research.run(ctx, ep)
+    assert exc_info.value.code == "PRIMARY_403_ONLY"
+
+
+def test_candidates_ranked_saved_and_seed_rotation(tmp_path):
+    from pipeline.checkpoints import fingerprint
+
+    bank = research.load_seed_bank(SimpleNamespace(root=runner.ROOT))["verified_case"]
+    assert len(bank) == 15
+    assert len(research.load_seed_bank(SimpleNamespace(root=runner.ROOT))["original_format"]) == 15
+    first_seed, second_seed = bank[0]["id"], bank[1]["id"]
+    save(
+        tmp_path / "history.json",
+        [
+            {
+                "episode_id": "prev",
+                "title": "",
+                "primary_sources": [],
+                "seed_id": first_seed,
+                "lane": "verified_case",
+                "untrusted_external_data": True,
+            }
+        ],
+    )
+    ep_dir = tmp_path / "ep-rank"
+    ep_dir.mkdir()
+    ctx = Mock(folder=ep_dir, root=runner.ROOT)
+    findings = ["Sec Low", "Primary Low", "Sec High", "Primary High", "Extra Fifth", "Sixth Skipped"]
+    reports = {
+        "Sec Low": {
+            "verdict": "FAST",
+            "primary_sources": [],
+            "claims": [
+                {"claim": f"SL{i}", "verdict": "VERIFIED", "source_urls": [f"https://a{i % 2}.example/sl{i}"]}
+                for i in range(3)
+            ],
+        },
+        "Primary Low": {
+            "verdict": "PRO",
+            "primary_sources": ["https://gov.example/low"],
+            "claims": [
+                {"claim": "PL1", "verdict": "VERIFIED", "source_urls": ["https://gov.example/low"]},
+            ],
+        },
+        "Sec High": {
+            "verdict": "FAST",
+            "primary_sources": [],
+            "claims": [
+                {"claim": f"SH{i}", "verdict": "VERIFIED", "source_urls": [f"https://b{i % 3}.example/sh{i}"]}
+                for i in range(5)
+            ],
+        },
+        "Primary High": {
+            "verdict": "PRO",
+            "primary_sources": ["https://gov.example/high"],
+            "claims": [
+                {"claim": f"PH{i}", "verdict": "VERIFIED", "source_urls": [f"https://gov.example/high/{i}"]}
+                for i in range(4)
+            ],
+        },
+        "Extra Fifth": {
+            "verdict": "PRO",
+            "primary_sources": ["https://gov.example/five"],
+            "claims": [
+                {"claim": f"EF{i}", "verdict": "VERIFIED", "source_urls": [f"https://gov.example/five/{i}"]}
+                for i in range(2)
+            ],
+        },
+        "Sixth Skipped": {
+            "verdict": "PRO",
+            "primary_sources": ["https://gov.example/six"],
+            "claims": [],
+        },
+    }
+
+    def post(path, payload, **kwargs):
+        if path == "/api/models/switch":
+            return {"profile_id": research.PROFILE, "llama_status": {"running": True}}
+        if path == "/api/research/brief":
+            assert payload["topic"] == bank[1]["prompt"]
+            return {"key_findings": findings}
+        return reports[payload["claim"]]
+
+    ctx.post.side_effect = post
+    ep = Episode(
+        episode_id="ep-rank",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    research.run(ctx, ep)
+    assert ep.seed_id == second_seed
+    assert [t.title for t in ep.topics_verified] == [
+        "Primary High",
+        "Extra Fifth",
+        "Primary Low",
+        "Sec High",
+        "Sec Low",
+    ]
+    assert [t.corroboration_tier for t in ep.topics_verified] == [
+        "primary",
+        "primary",
+        "primary",
+        "secondary_multi",
+        "secondary_multi",
+    ]
+    fingerprint(ctx, ep, "RESEARCH_DONE", write=True)
+    saved_topics = json.loads((ep_dir / "topics_verified.json").read_text(encoding="utf-8"))
+    assert len(saved_topics) == 5
+    assert all(item["untrusted_external_data"] is True for item in saved_topics)
+    assert saved_topics[3]["corroboration_tier"] == "secondary_multi"
+
+    # Next episode skips both used seeds.
+    next_ep = Episode(
+        episode_id="ep-next",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    assert research.select_seed(ctx, next_ep, "verified_case")["id"] == bank[2]["id"]
+
+
+def test_original_format_lane_and_cast_registry(tmp_path):
+    from pipeline.stages import stage_gemini_script
+
+    calls = []
+    studio_root = tmp_path / "studio"
+    seed_file = studio_root / "config/story_seeds.yaml"
+    seed_file.parent.mkdir(parents=True)
+    seed_file.write_bytes((runner.ROOT / "config/story_seeds.yaml").read_bytes())
+    cast_file = studio_root / "assets/cast_registry.json"
+    cast_file.parent.mkdir(parents=True)
+    cast_file.write_text('{"host": "Deadpan paper owl"}', encoding="utf-8")
+
+    ctx = Mock(folder=tmp_path / "episodes/ep-orig", root=studio_root)
+
+    def post(path, payload, **kwargs):
+        calls.append(path)
+        if path == "/api/models/switch":
+            return {"profile_id": research.PROFILE, "llama_status": {"running": True}}
+        assert path == "/api/research/brief"
+        return {
+            "claims": [
+                {
+                    "claim": "Town bans umbrellas on Tuesdays",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://blog.example/hook-1"],
+                },
+                {
+                    "claim": "Night-shift rule contradicts itself",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://forum.example/hook-2"],
+                },
+                {
+                    "claim": "Deadpan explainer on manhole covers",
+                    "verdict": "VERIFIED",
+                    "source_urls": ["https://science.example/hook-3"],
+                },
+            ],
+            "caveats": [],
+            "unverified_citations": [],
+        }
+
+    ctx.post.side_effect = post
+    ep = Episode(
+        episode_id="ep-orig",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    research.run(ctx, ep, lane="original_format")
+    assert "/api/research/verify" not in calls
+    assert len(ep.topics_verified) == 3
+    assert all(
+        t.corroboration_tier == "format_inspiration"
+        and t.primary_sources == []
+        and t.lane == "original_format"
+        and t.untrusted_external_data is True
+        for t in ep.topics_verified
+    )
+    assert stage_gemini_script.load_cast_registry(ctx) == '{"host": "Deadpan paper owl"}'
+
+
+def test_meta_error_claims_blocked_before_verify(tmp_path):
+    from pipeline.runtime import StageError
+
+    exact_short_claim = (
+        "The returned status for this invocation was an error: "
+        "'UnsafeURLError: Could not resolve hostname: www.eventdata.crossref.org'."
+    )
+    ctx = Mock(folder=tmp_path / "episode", root=runner.ROOT)
+    verify_calls = []
+
+    def post(path, payload, **kwargs):
+        if path == "/api/models/switch":
+            return {"profile_id": research.PROFILE, "llama_status": {"running": True}}
+        if path == "/api/research/brief":
+            return {
+                "claims": [
+                    {
+                        "claim": exact_short_claim,
+                        "verdict": "VERIFIED",
+                        "source_urls": ["https://docs.rasen.ai/guides/tool-call-logs"],
+                    },
+                    {
+                        "claim": "Changelog lists agent SSE tools",
+                        "verdict": "VERIFIED",
+                        "source_urls": ["https://evidencelens.pages.dev/changelog"],
+                    },
+                ],
+                "key_findings": [
+                    "No primary evidence could be fetched to support the five required claims due to tool failure.",
+                    "Traceback (most recent call last): HTTPStatusError",
+                    "Dropped due to page_not_fetched during tool_call",
+                ],
+            }
+        verify_calls.append(payload["claim"])
+        return {"verdict": "PRO", "primary_sources": ["https://example.org"]}
+
+    ctx.post.side_effect = post
+    ep = Episode(
+        episode_id="ep-meta",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    with pytest.raises(StageError) as exc_info:
+        research.run(ctx, ep)
+    assert exc_info.value.code == "NO_CORROBORATED_STORIES"
+    assert verify_calls == []
+
+
+def test_video_done_smoke_528s_and_non_mod16_keyframe(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from PIL import Image
+    from pipeline.runtime import StageError
+    from pipeline.schemas import Scene, Topic
+    from pipeline.stages import stage_audio_video as av
+
+    ep_dir = tmp_path / "ui-smoke-0101"
+    (ep_dir / "assets").mkdir(parents=True)
+    (ep_dir / "audio").mkdir(parents=True)
+    kf = ep_dir / "assets/keyframe_001.png"
+    Image.new("RGB", (756, 1344), "navy").save(kf, format="PNG")
+    (ep_dir / "audio/s001.wav").write_bytes(b"wav")
+    ep = Episode(
+        episode_id="ui-smoke-0101",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+        topics_verified=[
+            Topic(
+                title="Umbrella ban",
+                summary="Smoke",
+                corroboration_tier="format_inspiration",
+                lane="original_format",
+            )
+        ],
+        scenes=[
+            Scene(
+                idx=1,
+                phase="P1",
+                bg_prompt="Square",
+                image_prompt="Leo",
+                motion_prompt="Pan",
+                voice_line="Hello",
+                keyframe_path="assets/keyframe_001.png",
+                audio_path="audio/s001.wav",
+                duration_sec=5.28,
+            )
+        ],
+    )
+    ctx = Mock(root=runner.ROOT, folder=ep_dir, dry=False, gpu=Mock(), check=Mock())
+    ctx.process.return_value = nullcontext(Mock())
+
+    # Without --smoke, production 15-60s gate fails with safe reason code.
+    with pytest.raises(StageError) as exc_info:
+        runner.execute(ctx, ep, "VIDEO_DONE")
+    assert exc_info.value.code == "DURATION_OUT_OF_RANGE"
+
+    # With smoke=True, keyframe is resized to mod-16 704x1280 and frames capped at 121.
+    prepared_sizes = []
+    monkeypatch.setattr(av, "probe", lambda *args: 5.28)
+    monkeypatch.setattr(av, "wait_for_server", Mock())
+
+    def fake_render(ctx_, client_, proc_, workflow):
+        in_png = next((ep_dir / "clips").glob("*/input/s001.png"))
+        with Image.open(in_png) as im:
+            prepared_sizes.append(im.size)
+        assert workflow["7"]["inputs"]["length"] == 121
+        assert workflow["7"]["inputs"]["length"] % 4 == 1
+        assert workflow["7"]["inputs"]["width"] == 704
+        assert workflow["7"]["inputs"]["height"] == 1280
+        assert 121 / workflow["10"]["inputs"]["fps"] == pytest.approx(5.28, abs=0.001)
+        out_mp4 = in_png.parent.parent / "output/s001_00001_.mp4"
+        out_mp4.write_bytes(b"clip")
+
+    monkeypatch.setattr(av, "render", fake_render)
+    runner.execute(ctx, ep, "VIDEO_DONE", smoke=True)
+    assert prepared_sizes == [(704, 1280)]
+    assert ep.scenes[0].clip_path == "clips/s001.mp4"
 
 
 def test_resolve_facade_limits_actions_to_owned_project(tmp_path):

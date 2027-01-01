@@ -3,15 +3,28 @@
 import json
 import os
 from pathlib import Path
+import re
 import time
 from uuid import uuid4
 
-from PIL import Image
+from PIL import Image, ImageGrab
 
 from pipeline.stages.stage_gemini_script import GeminiUIAdapter, NANO
 from pipeline.supervised_ui import UIError
 
-DOWNLOAD = "Download full size"
+DOWNLOAD = "Download"
+COPY_ITEM = "Copy"
+EDIT_IMAGE = "Edit image"
+MORE_OPTIONS = "More options"
+TRANSIENT_GEMINI_ERROR = re.compile(
+    r"having a hard time fulfilling your request|something went wrong"
+    r"|couldn['\u2019]t generate|try again",
+    re.IGNORECASE,
+)
+
+
+def _transient_error_count(view):
+    return sum(1 for line in view.lines if TRANSIENT_GEMINI_ERROR.search(line))
 
 
 def image_valid(path):
@@ -29,17 +42,108 @@ def image_valid(path):
         return False
 
 
+_COORD_RE = re.compile(r"\(-?\d+,(-?\d+)\)")
+
+
+def _line_y(line):
+    match = _COORD_RE.search(line)
+    return int(match.group(1)) if match else None
+
+
+def _ctrl_row_and_y(view, ctrl):
+    label = f"[#{ctrl.label}]"
+    for i, line in enumerate(view.lines):
+        if line.lstrip(" │├└─").startswith(label):
+            return i, _line_y(line)
+    return -1, None
+
+
+def _more_options_for_marker(view, marker):
+    """Return the image 'More options' control belonging to marker's response.
+
+    windows-mcp lists interactive button nodes before leaf word nodes, so live
+    trees match by vertical Y coordinate (image buttons sit below the response
+    marker text, with no intervening prompt Copy prompt button).
+    """
+    marker_hits = [
+        (i, _line_y(row)) for i, row in enumerate(view.lines) if marker in row
+    ]
+    if not marker_hits:
+        return None
+    edit_buttons = [
+        (idx, ctrl, *_ctrl_row_and_y(view, ctrl))
+        for idx, ctrl in enumerate(view.controls)
+        if ctrl.name == EDIT_IMAGE and ctrl.role == "button"
+    ]
+    copy_prompt_ys = [
+        _ctrl_row_and_y(view, c)[1]
+        for c in view.controls
+        if c.name == "Copy prompt" and c.role == "button"
+    ]
+    for _, marker_y in sorted(marker_hits, key=lambda pair: -(pair[1] or 0)):
+        if marker_y is None:
+            continue
+        for idx, _ctrl, _edit_row, edit_y in reversed(edit_buttons):
+            if edit_y is None or edit_y <= marker_y:
+                continue
+            if any(
+                py is not None and marker_y < py < edit_y for py in copy_prompt_ys
+            ):
+                continue
+            if idx + 1 < len(view.controls):
+                nxt = view.controls[idx + 1]
+                if nxt.name == MORE_OPTIONS and nxt.role == "button":
+                    return nxt
+    return None
+
+
+def _copy_image_from_menu(ui, target, marker):
+    """Copy the generated image via More options -> Copy (avoids Save As dialog)."""
+    view = ui.snapshot()
+    more = _more_options_for_marker(view, marker)
+    if more is None:
+        raise UIError("Cannot locate Gemini image menu")
+    ui.call("Clipboard", mode="set", text="")
+    ui._act("Click", label=more.label)
+    menu_view = ui.wait(
+        lambda v: any(c.name == COPY_ITEM and c.role == "menu item" for c in v.controls),
+        timeout=15,
+    )
+    copy_ctrl = [c for c in menu_view.controls if c.name == COPY_ITEM and c.role == "menu item"]
+    if len(copy_ctrl) != 1:
+        raise UIError("Ambiguous Gemini Copy menu item")
+    ui._act("Click", label=copy_ctrl[0].label)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        ui.ctx.check()
+        grabbed = ImageGrab.grabclipboard()
+        if isinstance(grabbed, Image.Image) and min(grabbed.size) >= 720:
+            temporary = target.with_suffix(".partial")
+            grabbed.save(temporary, format="PNG")
+            if not image_valid(temporary):
+                raise UIError("Invalid Gemini clipboard image")
+            ui.ctx.check()
+            os.replace(temporary, target)
+            return
+        time.sleep(min(0.5, ui.ctx.remaining()))
+    raise UIError("Gemini clipboard image missing or corrupt")
+
+
 def download(ui, target, marker):
+    view = ui.snapshot()
+    if not any(c.name == DOWNLOAD for c in view.controls):
+        _copy_image_from_menu(ui, target, marker)
+        return
     folder = Path.home() / "Downloads"
     before = set(folder.iterdir())
     ui.click(
         DOWNLOAD,
-        lambda view: (
-            "Downloading" in view.text
-            or "Download complete" in view.text
+        lambda v: (
+            "Downloading" in v.text
+            or "Download complete" in v.text
             or bool(set(folder.iterdir()) - before)
         ),
-        require=lambda view: image_ready(view, marker),
+        require=lambda v: image_ready(v, marker),
     )
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
@@ -47,7 +151,7 @@ def download(ui, target, marker):
         candidates = [
             p
             for p in set(folder.iterdir()) - before
-            if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+            if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".tmp"}
         ]
         if len(candidates) > 1:
             raise UIError("Ambiguous Gemini image downloads")
@@ -71,42 +175,65 @@ def image_ready(view, marker):
     # prove that the currently displayed download belongs to the new response.
     if {"Stop response", "Stop generating"} & view.text:
         return False
-    downloads = [c for c in view.controls if c.name == DOWNLOAD]
-    if len(downloads) > 1:
+    direct = [c for c in view.controls if c.name == DOWNLOAD]
+    if len(direct) > 1:
         raise UIError("Multiple visible downloads, cannot identify the new image")
-    if not downloads or marker not in view.text:
-        return False
-    # Require the reference marker in the same response group as the download.
-    marker_rows = [
-        i for i, row in enumerate(view.lines) if row.endswith(f' "{marker}"')
-    ]
-    if len(marker_rows) != 1:
-        return False
-    label = f"[#{downloads[0].label}]"
-    download_row = next(
-        i for i, line in enumerate(view.lines) if line.lstrip(" │├└─").startswith(label)
-    )
-    first, last = sorted((marker_rows[0], download_row))
-    depth = min(
-        len(row) - len(row.lstrip(" │")) for row in view.lines[first : last + 1]
-    )
-    return depth >= 8 and not any(
-        "Copy response" in row for row in view.lines[first : last + 1]
-    )
+    if direct:
+        if marker not in view.text:
+            return False
+        marker_rows = [
+            i for i, row in enumerate(view.lines) if row.endswith(f' "{marker}"')
+        ]
+        if len(marker_rows) != 1:
+            return False
+        label = f"[#{direct[0].label}]"
+        download_row = next(
+            i for i, line in enumerate(view.lines) if line.lstrip(" │├└─").startswith(label)
+        )
+        first, last = sorted((marker_rows[0], download_row))
+        depth = min(
+            len(row) - len(row.lstrip(" │")) for row in view.lines[first : last + 1]
+        )
+        return depth >= 8 and not any(
+            'button "Copy"' in row for row in view.lines[first : last + 1]
+        )
+    return _more_options_for_marker(view, marker) is not None
 
 
 def generate(gemini, target, prompt):
     if image_valid(target):
         return
     ui = gemini.ui
-    marker = uuid4().hex
-    gemini.submit(
-        f"Generate one image only. Include the identifier {marker} in the response text "
-        f"outside the image. {prompt}",
-        NANO,
-    )
-    ui.wait(lambda view: image_ready(view, marker))
-    download(ui, target, marker)
+    for attempt in range(2):
+        ui.ctx.check()
+        marker = uuid4().hex
+        before_errors = _transient_error_count(ui.snapshot())
+        gemini.submit(
+            f"Generate one image only. Include the identifier {marker} in the response text "
+            f"outside the image. {prompt}",
+            NANO,
+        )
+        transient = False
+        try:
+            ready_view = ui.wait(
+                lambda view: image_ready(view, marker)
+                or (
+                    not ({"Stop response", "Stop generating"} & view.text)
+                    and _transient_error_count(view) > before_errors
+                )
+            )
+            if not image_ready(ready_view, marker):
+                transient = True
+                raise UIError("Gemini reported a transient generation error")
+            download(ui, target, marker)
+            return
+        except UIError as exc:
+            if attempt == 0 and (
+                transient or TRANSIENT_GEMINI_ERROR.search(str(exc))
+            ):
+                ui.ctx.check()
+                continue
+            raise
 
 
 def run(ctx, ep):
@@ -115,12 +242,20 @@ def run(ctx, ep):
     folder.mkdir(exist_ok=True)
     if folder.is_symlink():
         raise UIError("Unexpected assets directory")
-    with GeminiUIAdapter.open(ctx) as gemini:
+    with GeminiUIAdapter.open(ctx, stage="assets") as gemini:
         view = gemini.ui.snapshot()
-        if not ep.gemini_marker or not any(
-            ep.gemini_marker in text for text in view.text
-        ):
+        if not ep.gemini_marker:
             raise UIError("Open the original Gemini story conversation")
+        found = any(ep.gemini_marker in text for text in view.text)
+        scrolled = 0
+        while not found and scrolled < 5:
+            view = gemini.ui.scroll("up", wheel_times=30)
+            scrolled += 1
+            found = any(ep.gemini_marker in text for text in view.text)
+        if not found:
+            raise UIError("Open the original Gemini story conversation")
+        for _ in range(scrolled):
+            gemini.ui.scroll("down", wheel_times=30)
         gemini.select(NANO)
         sheet = folder / "characters.png"
         generate(

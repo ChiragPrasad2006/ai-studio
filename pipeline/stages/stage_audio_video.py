@@ -3,7 +3,7 @@
 import hashlib
 import json
 import math
-import shutil
+import re
 import socket
 import sys
 import tempfile
@@ -11,9 +11,23 @@ import time
 from pathlib import Path
 
 import httpx
+from PIL import Image, ImageOps
 import psutil
 
-from pipeline.runtime import save
+from pipeline.runtime import StageError, save
+
+MAX_WAN_FRAMES = 121
+WAN_SIZE = (704, 1280)
+_VOICE_TAG_RE = re.compile(r"\[[^\[\]\r\n]+\]")
+
+
+def build_whisper_prompt(lines):
+    """Strip bracketed stage/tone tags from scene voice lines for Whisper."""
+    cleaned = [
+        " ".join(_VOICE_TAG_RE.sub(" ", str(text)).split())
+        for text in lines
+    ]
+    return " ".join(part for part in cleaned if part)
 
 
 def media_folder(ctx, name):
@@ -61,6 +75,8 @@ def audio(ctx, ep):
         work = Path(tmp)
         lines = {s.idx: s.voice_line for s in ep.scenes}
         (work / "input.json").write_text(json.dumps(lines), encoding="utf-8")
+        whisper_prompt = build_whisper_prompt(s.voice_line for s in ep.scenes)
+        (work / "whisper_prompt.txt").write_text(whisper_prompt, encoding="utf-8")
         ctx.gpu.wait_free()
         ctx.run(
             [sys.executable, "-m", "pipeline.stages.media_audio", str(work)],
@@ -88,15 +104,42 @@ def audio(ctx, ep):
         ep.captions_srt = "audio/words.srt"
 
 
+def prepare_keyframe(source, dest, size=WAN_SIZE):
+    """Center-crop and resize a keyframe to Wan 2.2's mod-16 vertical resolution."""
+    width, height = size
+    if width <= 0 or height <= 0 or width % 16 or height % 16:
+        raise StageError("VIDEO_INPUT_INVALID", "Wan target size must be mod-16")
+    if source.is_symlink() or not source.is_file() or not source.stat().st_size:
+        raise StageError("VIDEO_INPUT_INVALID", "Missing scene keyframe")
+    try:
+        with Image.open(source) as img:
+            img.load()
+            fitted = ImageOps.fit(
+                img.convert("RGB"),
+                (width, height),
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.5),
+            )
+            fitted.save(dest, format="PNG")
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise StageError("VIDEO_INPUT_INVALID", "Invalid scene keyframe image") from exc
+    return (width, height)
+
+
 def workflow_for(template, scene, image):
     from workers.i2v_worker import _inject_workflow
 
     duration = scene.duration_sec
-    # Wan decodes 4n + 1 frames. Set playback rate from the exact narration length.
-    frames = max(5, 1 + 4 * math.ceil((duration * 24 - 1) / 4))
+    if not math.isfinite(duration) or duration <= 0:
+        raise StageError("VIDEO_INPUT_INVALID", "Invalid scene duration")
+    # Wan decodes 4n + 1 frames. Cap at 121 frames for 8 GB VRAM safety and set
+    # playback rate from the exact narration length so durations stay synced.
+    raw_frames = max(5, 1 + 4 * math.ceil((duration * 24 - 1) / 4))
+    frames = min(MAX_WAN_FRAMES, raw_frames)
     workflow = _inject_workflow(
         template, scene.motion_prompt, 42 + scene.idx, frames, image
     )
+    workflow["7"]["inputs"]["width"], workflow["7"]["inputs"]["height"] = WAN_SIZE
     workflow["10"]["inputs"]["fps"] = round(frames / duration, 3)
     save_video = workflow["11"]["inputs"]
     save_video["filename_prefix"] = f"s{scene.idx:03d}"
@@ -188,16 +231,16 @@ def video(ctx, ep):
                 or audio_path.resolve()
                 != ctx.folder.resolve() / "audio" / audio_path.name
             ):
-                raise ValueError("Unexpected scene audio")
+                raise StageError("VIDEO_INPUT_INVALID", "Unexpected scene audio")
             duration = probe(ctx, audio_path, "audio")
             if abs(duration - scene.duration_sec) > 0.001:
-                raise ValueError("Scene audio changed after synthesis")
+                raise StageError("VIDEO_DURATION_MISMATCH", "Scene audio changed after synthesis")
             source = ctx.folder / scene.keyframe_path
             if (
                 source.resolve()
                 != ctx.folder.resolve() / f"assets/keyframe_{scene.idx:03d}.png"
             ):
-                raise ValueError("Unexpected scene keyframe")
+                raise StageError("VIDEO_INPUT_INVALID", "Unexpected scene keyframe")
             image = f"s{scene.idx:03d}.png"
             workflow = workflow_for(template, scene, image)
             fingerprint = hashlib.sha256(
@@ -209,7 +252,7 @@ def video(ctx, ep):
             if reusable(ctx, output, fingerprint, duration):
                 scene.clip_path = f"clips/{output.name}"
                 continue
-            shutil.copyfile(source, inputs / image)
+            prepare_keyframe(source, inputs / image)
             jobs.append((scene, workflow, output, fingerprint))
         if not jobs:
             return
@@ -249,7 +292,10 @@ def video(ctx, ep):
                         or abs(probe(ctx, paths[0], "video") - scene.duration_sec)
                         > 0.001
                     ):
-                        raise ValueError(f"Wan duration mismatch for scene {scene.idx}")
+                        raise StageError(
+                            "VIDEO_DURATION_MISMATCH",
+                            f"Wan duration mismatch for scene {scene.idx}",
+                        )
                     ctx.check()
                     paths[0].replace(output)
                     save(

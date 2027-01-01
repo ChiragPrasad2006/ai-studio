@@ -78,6 +78,9 @@ def tools(root, episode):
     return codex, flags
 
 
+FILL_CROP_FILTER = (
+    "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+)
 CAPTION_FILTER = (
     "subtitles=audio/words.srt:"
     "force_style='FontName=Arial,FontSize=19,Bold=1,Outline=2,MarginV=60,Alignment=2'"
@@ -107,7 +110,7 @@ def assemble_fallback(ctx, ep, clips, work, target):
         previous_frame = end_frame
         ctx.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-n", "-i", clip, "-an", "-vf",
-             "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+             f"{FILL_CROP_FILTER},"
              "fps=24,setsar=1,eq=contrast=1.08:saturation=1.12,tpad=stop_mode=clone:stop_duration=0.1",
              "-frames:v", str(frames), "-c:v", "libx264", "-preset", "fast",
              "-pix_fmt", "yuv420p", work / f"clip{index}.mp4"]
@@ -189,6 +192,9 @@ def primary_edit(ctx, ep, clips, work):
         + "\nAt project_create pass the whole project_create object above including nested "
           "settings. Defaults are landscape and are invalid. Use project_get to verify the "
           "actual width=1080, height=1920 and fps=24/1 before importing. "
+          "Scale-to-fill and center-crop every clip (such as 704x1280 Wan clips) to fill "
+          "1080x1920 edge-to-edge (force_original_aspect_ratio=increase,crop=1080:1920); "
+          "do not letterbox or pillarbox with black bars. "
           "Render and verify a clean cut before adding any caption overlays. "
           "Then use caption_edit for all these cues and export both editable files. "
           "The runner burns delivery captions separately.\n"

@@ -34,20 +34,23 @@ def test_narration_clips_and_word_timing(tmp_path, monkeypatch):
             result.append({"wav_path": str(path)})
         return {"beats": result}
 
-    monkeypatch.setattr(tts, "_synthesize_qwen3", speech)
-    monkeypatch.setattr(
-        tts,
-        "_run_faster_whisper_word_timings",
-        lambda *args: {
+    captured_prompts = []
+
+    def fake_whisper(*args, **kwargs):
+        captured_prompts.append(kwargs.get("initial_prompt"))
+        return {
             "words": [
                 {"word": "Hello", "start": 0, "end": 0.9},
                 {"word": "there", "start": 1.6, "end": 2.6},
             ]
-        },
-    )
-    lines = {1: "Hello [pause]", 2: "[gasp] there"}
+        }
+
+    monkeypatch.setattr(tts, "_synthesize_qwen3", speech)
+    monkeypatch.setattr(tts, "_run_faster_whisper_word_timings", fake_whisper)
+    lines = {1: "[tone: dry, brisk pace] Hello [pause]", 2: "[gasp] there"}
     media_audio.generate(tmp_path, lines)
     media_audio.captions(tmp_path, lines)
+    assert captured_prompts == ["Hello there"]
     assert (tmp_path / "narration.wav").stat().st_size == 44 + 48000 * 2.76
     assert (tmp_path / "words.srt").read_text().splitlines() == [
         "1",
@@ -96,6 +99,41 @@ def test_audio_gate_and_probe(tmp_path):
     assert ep.captions_srt == "audio/words.srt"
 
 
+def test_whisper_prompt_strips_stage_tags(tmp_path):
+    prompt = media.build_whisper_prompt(
+        [
+            "[tone: dry, brisk pace] In Alderwick, [pause] Leo forgot.",
+            "[gasp] Constable Clara Bell stepped in.",
+        ]
+    )
+    assert prompt == "In Alderwick, Leo forgot. Constable Clara Bell stepped in."
+    assert "[" not in prompt and "]" not in prompt
+    written = []
+    ctx = SimpleNamespace(folder=tmp_path, root=tmp_path, gpu=Mock(), check=Mock())
+    ep = SimpleNamespace(
+        scenes=[
+            SimpleNamespace(
+                idx=1, voice_line="[tone: dry] Leo forgot the calendar. [pause]"
+            )
+        ]
+    )
+
+    def run(argv, **kwargs):
+        if "pipeline.stages.media_audio" in argv:
+            work = Path(argv[-1])
+            written.append((work / "whisper_prompt.txt").read_text(encoding="utf-8"))
+            for name in ("s001.wav", "narration.wav", "timings.json", "words.srt"):
+                (work / name).write_text("data", encoding="utf-8")
+            return ""
+        return json.dumps(
+            {"streams": [{"codec_type": "audio", "codec_name": "pcm_s16le", "duration": "2.0"}]}
+        )
+
+    ctx.run = Mock(side_effect=run)
+    media.audio(ctx, ep)
+    assert written == ["Leo forgot the calendar."]
+
+
 @pytest.mark.parametrize("duration", [0.45, 1.025, 4.774, 8.1])
 def test_wan_duration(duration):
     template = json.loads(Path("workflows/wan22_i2v_api.json").read_text())
@@ -133,7 +171,12 @@ def test_resume_validates_clip_and_motion(tmp_path, monkeypatch):
     for name in (scene.keyframe_path, scene.audio_path):
         path = tmp_path / name
         path.parent.mkdir()
-        path.write_bytes(b"fixture")
+        if name.endswith(".png"):
+            from PIL import Image
+
+            Image.new("RGB", (64, 64), "navy").save(path, format="PNG")
+        else:
+            path.write_bytes(b"fixture")
     monkeypatch.setattr(media, "probe", lambda *args: 2.4)
     monkeypatch.setattr(media, "wait_for_server", Mock())
 

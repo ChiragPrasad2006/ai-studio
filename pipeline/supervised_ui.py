@@ -18,7 +18,7 @@ class UIError(RuntimeError):
     pass
 
 
-TOOLS = {"Snapshot", "Click", "Type", "Clipboard", "ControlStatus"}
+TOOLS = {"Snapshot", "Click", "Type", "Clipboard", "Shortcut", "Scroll", "ControlStatus"}
 
 
 class WindowsMCP:
@@ -96,6 +96,8 @@ class WindowsMCP:
         if name == "ControlStatus":
             return result["structuredContent"]
         blocks = result["content"]
+        if name == "Snapshot" and args.get("save_path") and blocks and blocks[0]["type"] == "text":
+            return blocks[0]["text"]
         if len(blocks) != 1 or blocks[0]["type"] != "text":
             raise UIError("Unexpected Windows MCP result")
         return blocks[0]["text"]
@@ -130,6 +132,7 @@ def connection(ctx):
         FASTMCP_JSON_RESPONSE="true",
         ANONYMIZED_TELEMETRY="false",
         WINDOWS_MCP_WATCHDOG="false",
+        WINDOWS_MCP_MAX_TREE_ELEMENTS="4000",
     )
     args = [
         uvx,
@@ -168,10 +171,18 @@ def connection(ctx):
 
 
 @contextmanager
-def desktop(ctx, window):
+def desktop(ctx, window, stage="ui"):
     with connection(ctx) as mcp:
+        ui = SupervisedUI(ctx, window, mcp.call, stage=stage)
         try:
-            yield SupervisedUI(ctx, window, mcp.call)
+            yield ui
+        except UIError:
+            ui.save_error_screenshot()
+            try:
+                mcp.call("ControlStatus", release=True)
+            except UIError:
+                pass
+            raise
         except BaseException:
             # Preserve kill/deadline and uncertain-dispatch errors on shutdown.
             try:
@@ -210,6 +221,15 @@ class Control:
 
 class Snapshot:
     def __init__(self, text, window):
+        if isinstance(text, str) and text.startswith('["'):
+            import json
+
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], str):
+                    text = parsed[0]
+            except ValueError:
+                pass
         head, sep, tree = text.partition("UI Tree:\n")
         focused, _, opened = head.partition("Focused Window:\n")[2].partition(
             "Opened Windows:"
@@ -242,7 +262,17 @@ class Snapshot:
             not tree.startswith("desktop\n")
             or not roots
             or roots[0][1] != window
-            or any(root[1] not in {"Desktop", "Taskbar"} for root in roots[1:])
+            or any(
+                root[1]
+                not in {
+                    "",
+                    "Desktop",
+                    "Taskbar",
+                    "Windows Input Experience",
+                    "windows-mcp-flash",
+                }
+                for root in roots[1:]
+            )
         ):
             raise UIError("Unexpected window or popup")
         if len(roots) > 1:
@@ -279,16 +309,34 @@ class Snapshot:
             raise UIError("Expected exactly one matching desktop control")
         return choices[0]
 
+    def find_prefix(self, prefix, action="click"):
+        choices = [
+            c
+            for c in self.controls
+            if c.name.startswith(prefix) and c.action == action
+        ]
+        if len(choices) != 1:
+            raise UIError("Expected exactly one matching desktop control")
+        return choices[0]
+
+    def find_role(self, role, action="scroll"):
+        choices = [c for c in self.controls if c.role == role and c.action == action]
+        if len(choices) != 1:
+            raise UIError("Expected exactly one matching desktop control")
+        return choices[0]
+
 
 class SupervisedUI:
-    def __init__(self, ctx, window, call):
+    def __init__(self, ctx, window, call, stage="ui"):
         if window not in WINDOWS:
             raise UIError("Window outside allowlist")
         self.ctx = ctx
         self.window = window
         self.call = call
+        self.stage = re.sub(r"[^A-Za-z0-9_-]", "_", str(stage or "ui"))[:32] or "ui"
         self.handle = None
         self.owned = False
+        self._saved_error_png = False
 
     def snapshot(self):
         self.ctx.check()
@@ -306,6 +354,12 @@ class SupervisedUI:
 
     def _act(self, name, **params):
         self.ctx.check()
+        if name == "Shortcut" and params.get("shortcut") not in {
+            "ctrl+a",
+            "backspace",
+            "ctrl+v",
+        }:
+            raise UIError("Disallowed desktop shortcut")
         answer = self.call(name, **params)
         self.owned = True
         after = self.snapshot()
@@ -313,9 +367,50 @@ class SupervisedUI:
             r"Single left clicked at \(-?\d+,-?\d+\)\.", answer
         ):
             raise UIError("Unconfirmed desktop click")
-        if name == "Type" and ("Warning:" in answer or not answer.startswith("Typed ")):
+        if name == "Type" and (
+            not answer.startswith("Typed ")
+            or (
+                "Warning:" in answer
+                and f"Field reads back '{params.get('text', '')}'." not in answer
+            )
+        ):
             raise UIError("Unconfirmed desktop typing")
+        if name == "Shortcut" and not answer.startswith("Pressed "):
+            raise UIError("Unconfirmed desktop shortcut")
+        if name == "Scroll" and not answer.startswith("Scrolled "):
+            raise UIError("Unconfirmed desktop scroll")
         return after
+
+    def scroll(self, direction="down", wheel_times=20):
+        if direction not in {"up", "down"}:
+            raise UIError("Disallowed scroll direction")
+        before = self.snapshot()
+        docs = [c for c in before.controls if c.role == "document" and c.action == "scroll"]
+        if len(docs) == 1:
+            return self._act(
+                "Scroll",
+                label=docs[0].label,
+                direction=direction,
+                wheel_times=int(wheel_times),
+            )
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        user32 = ctypes.windll.user32
+        if self.handle is None or not user32.GetWindowRect(self.handle, ctypes.byref(rect)):
+            raise UIError("Cannot locate Gemini scroll area")
+        cx = int(rect.left + (rect.right - rect.left) * 0.65)
+        cy = int(rect.top + (rect.bottom - rect.top) * 0.5)
+        return self._act(
+            "Scroll",
+            loc=[cx, cy],
+            direction=direction,
+            wheel_times=int(wheel_times),
+        )
+
+    def scroll_down(self, wheel_times=20):
+        return self.scroll("down", wheel_times=wheel_times)
 
     def click(self, name, verify, *, require=None):
         before = self.snapshot()
@@ -326,6 +421,8 @@ class SupervisedUI:
             "button",
             "menu item",
             "menuitem",
+            "menu item radio button",
+            "menu item checkbox",
             "list item",
             "listitem",
             "tab item",
@@ -345,9 +442,16 @@ class SupervisedUI:
         field = before.find(name, "fill")
         if field.role != "edit":
             raise UIError("Expected editable text control")
-        after = self._act(
-            "Type", label=field.label, text=text, clear=True, press_enter=False
-        )
+        if len(text) > 120:
+            self._act("Click", label=field.label)
+            self._act("Shortcut", shortcut="ctrl+a")
+            self._act("Shortcut", shortcut="backspace")
+            self.call("Clipboard", mode="set", text=text)
+            after = self._act("Shortcut", shortcut="ctrl+v")
+        else:
+            after = self._act(
+                "Type", label=field.label, text=text, clear=True, press_enter=False
+            )
         if f'[value:"{text}"]' not in after.find(name, "fill").details:
             raise UIError("Desktop field read-back mismatch")
 
@@ -361,28 +465,47 @@ class SupervisedUI:
                 raise UIError("Desktop state timed out")
             time.sleep(min(1, self.ctx.remaining()))
 
-    def diagnostic(self):
-        # Only capture the verified Gemini window, never the whole desktop.
-        import ctypes
-        from ctypes import wintypes
+    def save_error_screenshot(self, stage=None):
+        """Save a timestamped debug PNG inside the episode folder without masking UIError."""
+        if self._saved_error_png:
+            return None
+        from pathlib import Path
 
-        self.snapshot()
-        rect = wintypes.RECT()
-        user32 = ctypes.windll.user32
-        if user32.GetForegroundWindow() != self.handle or not user32.GetWindowRect(
-            self.handle, ctypes.byref(rect)
-        ):
-            raise UIError("Cannot isolate Gemini window")
-        path = self.ctx.folder / f"selector-{uuid4().hex}.png"
-        self.ctx.check()
-        self.call(
-            "Snapshot",
-            use_annotation=False,
-            use_ui_tree=False,
-            region=[rect.left, rect.top, rect.right, rect.bottom],
-            save_path=str(path),
-        )
-        if path.is_file():
-            self.ctx.report(
-                f"Gemini selector verification failed. Local screenshot {path.name}"
-            )
+        folder = getattr(self.ctx, "folder", None)
+        if not isinstance(folder, Path):
+            return None
+        label = re.sub(r"[^A-Za-z0-9_-]", "_", str(stage or self.stage))[:32] or "ui"
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = folder / f"ui_error_{label}_{stamp}.png"
+        if path.exists():
+            path = folder / f"ui_error_{label}_{stamp}_{uuid4().hex[:6]}.png"
+        args = {
+            "use_annotation": False,
+            "use_ui_tree": False,
+            "save_path": str(path),
+        }
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            user32 = ctypes.windll.user32
+            if (
+                self.handle is not None
+                and user32.GetForegroundWindow() == self.handle
+                and user32.GetWindowRect(self.handle, ctypes.byref(rect))
+            ):
+                args["region"] = [rect.left, rect.top, rect.right, rect.bottom]
+            self._saved_error_png = True
+            folder.mkdir(parents=True, exist_ok=True)
+            self.call("Snapshot", **args)
+            if path.is_file():
+                self.ctx.report(
+                    f"UI error ({label}). Local screenshot {path.name}"
+                )
+            return path
+        except Exception:
+            return None
+
+    def diagnostic(self):
+        return self.save_error_screenshot()

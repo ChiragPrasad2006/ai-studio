@@ -188,6 +188,7 @@ def _run_faster_whisper_word_timings(
     srt_path: Path,
     timings_json_path: Path,
     model_size: str = "base.en",
+    initial_prompt: str | None = None,
 ) -> dict[str, Any]:
     """Run faster-whisper on CPU to emit word-level .srt and .json timings."""
     model = WhisperModel(
@@ -196,7 +197,10 @@ def _run_faster_whisper_word_timings(
         compute_type="int8",
         download_root=str(CACHE_ROOT / "hf" / "whisper"),
     )
-    segments, info = model.transcribe(str(wav_path), word_timestamps=True)
+    transcribe_kwargs: dict[str, Any] = {"word_timestamps": True}
+    if initial_prompt and initial_prompt.strip():
+        transcribe_kwargs["initial_prompt"] = initial_prompt.strip()
+    segments, info = model.transcribe(str(wav_path), **transcribe_kwargs)
     words: list[dict[str, Any]] = []
     srt_lines: list[str] = []
     cue_idx = 1

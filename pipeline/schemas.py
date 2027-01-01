@@ -29,13 +29,37 @@ class Record(BaseModel):
     )
 
 
+Lane = Literal["verified_case", "original_format"]
+CorroborationTier = Literal["primary", "secondary_multi", "format_inspiration"]
+
+
 class Topic(Record):
     title: Text
     summary: Text
-    primary_sources: list[str] = Field(min_length=1)
+    corroboration_tier: CorroborationTier = "primary"
+    primary_sources: list[str] = []
+    secondary_sources: list[str] = []
+    verified_quotes: int = Field(default=0, ge=0)
+    distinct_domains: int = Field(default=0, ge=0)
+    seed_id: str = ""
+    lane: Lane = "verified_case"
     caveats: list[str] = []
     unverified_citations: list[str] = []
     untrusted_external_data: Literal[True] = True
+
+    @model_validator(mode="after")
+    def validate_corroboration(self):
+        if self.corroboration_tier == "primary" and not self.primary_sources:
+            raise ValueError("Primary-tier topic requires primary_sources")
+        if self.corroboration_tier == "secondary_multi" and (
+            self.verified_quotes < 3
+            or self.distinct_domains < 2
+            or not self.secondary_sources
+        ):
+            raise ValueError(
+                "secondary_multi requires >=3 verified quotes across >=2 domains"
+            )
+        return self
 
 
 class Scene(Record):
@@ -90,6 +114,9 @@ class Episode(Record):
     deadline_ist: datetime
     dry_run: bool = False
     stage: Stage = "INIT"
+    story_lane: Lane = "verified_case"
+    seed_id: str = ""
+    reason_code: str = ""
     topics_verified: list[Topic] = []
     selected_topic: str = ""
     characters: list[str] = []

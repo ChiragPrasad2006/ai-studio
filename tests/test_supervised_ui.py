@@ -102,14 +102,31 @@ def test_kill_checked_between_snapshot_and_action():
 
 def test_type_readback_required():
     ui, calls = desktop_mock(
-        screen(("Ask Gemini", "")), screen(("Ask Gemini", "wrong"))
+        screen(("Enter a prompt for Gemini", "")),
+        screen(("Enter a prompt for Gemini", "wrong")),
     )
     with pytest.raises(UIError):
-        ui.type("Ask Gemini", "prompt")
+        ui.type("Enter a prompt for Gemini", "prompt")
     assert calls[2] == (
         "Type",
         {"label": 0, "clear": True, "press_enter": False, "text": "prompt"},
     )
+
+
+def test_type_accepts_clear_placeholder_warning_with_exact_readback():
+    def call(name, **args):
+        if name == "ControlStatus":
+            return {"state": "ai"}
+        if name == "Snapshot":
+            return screen(("Enter a prompt for Gemini", "hello"))
+        return (
+            "Typed hello at (1104,535). Warning: EditControl 'Enter a prompt for Gemini' "
+            "still held text after clearing (Home, Shift+End, Backspace, then UIA ValuePattern). "
+            "Field reads back 'hello'."
+        )
+
+    ui = SupervisedUI(Mock(), "Gemini", call)
+    ui.type("Enter a prompt for Gemini", "hello")
 
 
 def test_mcp_discovery_and_no_retry_on_timeout():
@@ -142,6 +159,8 @@ def test_mcp_discovery_and_no_retry_on_timeout():
                         "Type",
                         "ControlStatus",
                         "Clipboard",
+                        "Shortcut",
+                        "Scroll",
                     )
                 ]
             }
@@ -199,7 +218,9 @@ def test_gemini_selector_abort(monkeypatch):
     from pipeline.stages.stage_gemini_script import GeminiUIAdapter, NEON
 
     ui, calls = desktop_mock(
-        screen("Choose model"), screen("Choose model"), screen("Other model")
+        screen("Open mode picker, currently Auto"),
+        screen("Open mode picker, currently Auto"),
+        screen("Other model"),
     )
     diagnostic = Mock()
     monkeypatch.setattr(ui, "diagnostic", diagnostic)
@@ -207,6 +228,30 @@ def test_gemini_selector_abort(monkeypatch):
         GeminiUIAdapter(ui).select(NEON)
     diagnostic.assert_called_once()
     assert sum(name == "Click" for name, _ in calls) == 1
+
+
+def test_live_gemini_siblings_and_error_screenshot(tmp_path):
+    from pipeline.supervised_ui import Snapshot
+
+    frame = (
+        screen("Enter a prompt for Gemini")
+        + '\n├── window ""\n├── window "Windows Input Experience"\n└── window "Taskbar"'
+    )
+    assert Snapshot(frame, "Gemini").find("Enter a prompt for Gemini").label == 0
+
+    ctx = Mock(folder=tmp_path)
+    def call(name, **args):
+        if name == "Snapshot":
+            from pathlib import Path
+
+            Path(args["save_path"]).write_bytes(b"\x89PNG\r\n\x1a\n")
+            return "saved"
+        return {"state": "ai"}
+
+    ui = SupervisedUI(ctx, "Gemini", call, stage="script")
+    path = ui.save_error_screenshot()
+    assert path is not None and path.name.startswith("ui_error_script_") and path.is_file()
+    ctx.report.assert_called_once()
 
 
 def test_gemini_script_and_assets(tmp_path, monkeypatch):
@@ -253,7 +298,7 @@ def test_gemini_script_and_assets(tmp_path, monkeypatch):
     gemini.script.side_effect = lambda prompt: (
         prompt.split()[4] + "\n" + json.dumps(data)
     )
-    monkeypatch.setattr(script.GeminiUIAdapter, "open", lambda _: nullcontext(gemini))
+    monkeypatch.setattr(script.GeminiUIAdapter, "open", lambda _, **kw: nullcontext(gemini))
     script.run(ctx, ep)
     assert ep.selected_topic == "Story"
     gemini.ui.snapshot.return_value.text = {ep.gemini_marker}
@@ -344,3 +389,36 @@ def test_mcp_091_desktop_indentation():
     assert Snapshot(tree, "Gemini").find("Send message").label == 0
     with pytest.raises(UIError):
         Snapshot(tree + '\n        └── window "Other"', "Gemini")
+
+
+def test_gemini_transient_error_retries_once_then_fails(tmp_path, monkeypatch):
+    from pipeline.stages import stage_gemini_assets as assets
+    from pipeline.supervised_ui import Snapshot
+
+    clean = Snapshot(screen("Copy"), "Gemini")
+    err_view = Snapshot(
+        screen("Copy")
+        + '\n    └── text "I\'m having a hard time fulfilling your request"',
+        "Gemini",
+    )
+    ready_view = Snapshot(screen("Copy"), "Gemini")
+
+    gemini = Mock()
+    gemini.ui.snapshot.return_value = clean
+    gemini.ui.wait.side_effect = [err_view, ready_view]
+    monkeypatch.setattr(assets, "image_ready", lambda view, marker: view is ready_view)
+    downloaded = []
+    monkeypatch.setattr(
+        assets, "download", lambda ui, target, marker: downloaded.append(target.name)
+    )
+    target = tmp_path / "keyframe_002.png"
+    assets.generate(gemini, target, "Scene 2")
+    assert gemini.submit.call_count == 2
+    assert downloaded == ["keyframe_002.png"]
+
+    # Two consecutive transient errors must still raise UIError (max 1 retry).
+    gemini.submit.reset_mock()
+    gemini.ui.wait.side_effect = [err_view, err_view]
+    with pytest.raises(UIError, match="transient generation error"):
+        assets.generate(gemini, target, "Scene 2")
+    assert gemini.submit.call_count == 2

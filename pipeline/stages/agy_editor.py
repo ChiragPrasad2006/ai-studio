@@ -17,7 +17,8 @@ PHOTOCRAFT_TOOLS = [
     "doc_inspect", "doc_select", "doc_export", "doc_save", "doc_close",
 ]
 QUOTA = re.compile(
-    r"\b429\b|too many requests|exceeded retry limit|rate[_ -]limit|5h limit|weekly limit",
+    r"\b429\b|too many requests|exceeded retry limit|rate[_ -]limit|5h limit|weekly limit"
+    r"|hit your usage limit|usage limit reached|insufficient_quota",
     re.IGNORECASE,
 )
 

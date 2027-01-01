@@ -38,6 +38,27 @@ def save(path, data):
     os.replace(f.name, path)
 
 
+SAFE_REASON_CODES = frozenset({
+    "NO_CORROBORATED_STORIES",
+    "PRIMARY_403_ONLY",
+    "DURATION_OUT_OF_RANGE",
+    "VIDEO_INPUT_INVALID",
+    "VIDEO_DURATION_MISMATCH",
+})
+
+
+class StageError(RuntimeError):
+    """Typed stage error carrying only a safe enum reason code."""
+
+    def __init__(self, code, detail=""):
+        if code not in SAFE_REASON_CODES:
+            raise ValueError("Unsupported stage reason code")
+        self.code = code
+        self.detail = str(detail)[:300]
+        self.stage = ""
+        super().__init__(code)
+
+
 class CommandFailed(RuntimeError):
     """Sanitized public exception with private, bounded diagnostics."""
 

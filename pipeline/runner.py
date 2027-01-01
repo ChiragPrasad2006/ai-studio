@@ -14,7 +14,7 @@ from scripts.episode_gate import gate
 from . import dry_run
 from .checkpoints import ORDER, fingerprint, first_incomplete
 from .deadline import Cutoff, Deadline, now
-from .runtime import Runtime, save, win_job
+from .runtime import Runtime, StageError, save, win_job
 from .schemas import Episode, EpisodeId
 from .stages import (
     stage_audio_video,
@@ -50,12 +50,12 @@ def persist(ctx, ep):
     save(ctx.folder / "episode.json", data)
 
 
-def execute(ctx, ep, stage):
+def execute(ctx, ep, stage, *, smoke=False):
     if ctx.dry:
         dry_run.produce(ctx, ep, stage)
         return
     if stage == "RESEARCH_DONE":
-        stage_research.run(ctx, ep)
+        stage_research.run(ctx, ep, lane=ep.story_lane)
     elif stage == "SCRIPT_DONE":
         stage_gemini_script.run(ctx, ep)
     elif stage == "ASSETS_DONE":
@@ -72,22 +72,24 @@ def execute(ctx, ep, stage):
         stage_gemini_assets.run(ctx, ep)
         ctx.gpu.release_llm()
     elif stage in ("AUDIO_DONE", "VIDEO_DONE", "EDIT_DONE"):
-        if (
-            stage in {"VIDEO_DONE", "EDIT_DONE"}
-            and not 15 <= sum(s.duration_sec for s in ep.scenes) <= 60
-        ):
-            raise ValueError("Narration outside the 15â€“60 second delivery window")
+        total_sec = sum(s.duration_sec for s in ep.scenes)
+        if stage in {"VIDEO_DONE", "EDIT_DONE"} and not smoke and not 15 <= total_sec <= 60:
+            raise StageError(
+                "DURATION_OUT_OF_RANGE",
+                "Narration outside the 15–60 second delivery window",
+            )
         if ctx.gpu.lease is None:
             ctx.gpu.release_llm()
         ctx.gpu.wait_free()
-        {
-            "AUDIO_DONE": stage_audio_video.audio,
-            "VIDEO_DONE": stage_audio_video.video,
-            "EDIT_DONE": stage_codex_resolve.run,
-        }[stage](ctx, ep)
+        if stage == "AUDIO_DONE":
+            stage_audio_video.audio(ctx, ep)
+        elif stage == "VIDEO_DONE":
+            stage_audio_video.video(ctx, ep)
+        else:
+            stage_codex_resolve.run(ctx, ep, smoke=smoke)
 
 
-def drive(ctx, ep, *, stop_after=None, publish=False, platform=None):
+def drive(ctx, ep, *, stop_after=None, publish=False, platform=None, smoke=False):
     current = "INIT"
     if ep.dry_run != ctx.dry or ep.episode_id != ctx.folder.name:
         ctx.close()
@@ -122,11 +124,12 @@ def drive(ctx, ep, *, stop_after=None, publish=False, platform=None):
         for current in ORDER[index:]:
             ctx.check()
             start = time.monotonic()
-            execute(ctx, ep, current)
+            execute(ctx, ep, current, smoke=smoke)
             ctx.check()
             ep.checkpoints[current] = fingerprint(ctx, ep, current, write=True)
             ep.stage_timings[current] = time.monotonic() - start
             ep.stage = current
+            ep.reason_code = ""
             persist(ctx, ep)
             if current == "SCRIPT_DONE" and not ctx.dry:
                 stage_research.remember(ctx, ep)
@@ -135,10 +138,23 @@ def drive(ctx, ep, *, stop_after=None, publish=False, platform=None):
         current = "AWAIT_APPROVAL"
         ctx.check()
         start = time.monotonic()
-        ep.stage = stage_review_publish.request(ctx, ep)
+        ep.stage = stage_review_publish.request(ctx, ep, smoke=smoke)
         ep.stage_timings[current] = time.monotonic() - start
+        ep.reason_code = ""
         persist(ctx, ep)
         return ep
+    except StageError as exc:
+        exc.stage = current
+        if not publish and ep.stage not in ("AWAIT_APPROVAL", "REJECTED", "PUBLISHED"):
+            ep.stage = "FAILED"
+        ep.reason_code = exc.code
+        message = f"{current}: {exc.code}"
+        ep.errors.append(message)
+        persist(ctx, ep)
+        ctx.report(
+            f"{ep.episode_id} {ep.stage} at {message}. Check the local episode before resuming."
+        )
+        raise
     except Exception as exc:
         # Never persist raw desktop text, provider responses or command lines.
         cutoff = (
@@ -173,9 +189,12 @@ def main(argv=None, root=ROOT):
     parser.add_argument("--resume")
     parser.add_argument("--platform", choices=["youtube", "instagram"])
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--deadline-ist", default="07:00")
+    parser.add_argument("--lane", choices=list(stage_research.VALID_LANES))
     parser.add_argument("--stop-after", choices=[*ORDER, "AWAIT_APPROVAL"])
     args = parser.parse_args(argv)
+    active_lane = stage_research.resolve_lane(args.lane)
     if args.platform and not args.publish:
         parser.error("--platform requires --publish")
     if args.publish or args.refresh_editing_skill:
@@ -213,6 +232,8 @@ def main(argv=None, root=ROOT):
             deadline = Deadline(args.deadline_ist)
         if path.is_file():
             ep = Episode.model_validate_json(path.read_bytes())
+            if args.lane and ep.stage not in ("AWAIT_APPROVAL", "PUBLISHED", "REJECTED"):
+                ep.story_lane = active_lane
             if ep.stage == "AWAIT_APPROVAL" and not args.run_nightly:
                 deadline = ManualLimit()
         else:
@@ -223,6 +244,7 @@ def main(argv=None, root=ROOT):
                 created_at_ist=now(),
                 deadline_ist=deadline.target,
                 dry_run=args.dry_run,
+                story_lane=active_lane,
             )
         if (
             not args.dry_run
@@ -244,6 +266,7 @@ def main(argv=None, root=ROOT):
             stop_after=args.stop_after,
             publish=bool(args.publish),
             platform=args.platform,
+            smoke=args.smoke,
         )
         print(f"{ep.episode_id} {ep.stage} {path}")
         return 0
@@ -252,6 +275,13 @@ def main(argv=None, root=ROOT):
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except StageError as exc:
+        label = f"{exc.stage}: {exc.code}" if exc.stage else exc.code
+        print(
+            f"Studio stopped ({label}). Inspect local prerequisites and episode.json.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except (Exception, KeyboardInterrupt) as exc:
         print(
             f"Studio stopped ({type(exc).__name__}). Inspect local prerequisites and episode.json.",
