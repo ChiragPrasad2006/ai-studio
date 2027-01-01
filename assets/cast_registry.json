@@ -1,9 +1,11 @@
 {
   "avatar_path": "assets/narrator_avatar.png",
+  "channel_handle": "@wick.alder",
+  "lane": "verified_case",
   "visual_style_lock": "Stylized 3D animated film still (Pixar-meets-noir), smooth painterly 3D character shading, expressive stylized proportions, moody indigo-teal night shadows with warm amber practical key lighting, fine diagonal rain streaks, shallow depth of field, zero photorealism.",
   "recurring_cast": [
     {
-      "name": "The Narrator",
+      "name": "Alder Wick",
       "appearance": "Stylized 3D animated man in his late 20s with a deadpan raised-eyebrow expression, dark brown fedora, round wire-frame glasses, dark knit scarf, khaki-mustard double-breasted trench coat, carrying a glowing warm brass oil lantern."
     }
   ],
