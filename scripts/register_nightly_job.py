@@ -17,6 +17,7 @@ def pin(root):
         ("workers", "*.py"),
         ("workflows", "*.json"),
         ("skills/viral-editing-playbook", "SKILL.md"),
+        ("skills/omni-video-cookbook", "SKILL.md"),
     ):
         for path in sorted((root / folder).rglob(pattern)):
             if not path.resolve().is_relative_to(root.resolve()):

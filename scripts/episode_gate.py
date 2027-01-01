@@ -20,7 +20,7 @@ def gate(root, today=None):
         if data["episode_id"] != path.parent.name:
             raise ValueError("Invalid episode directory")
         stage = data["stage"]
-        if stage == "AWAIT_APPROVAL" or (
+        if stage in {"AWAIT_APPROVAL", "AWAIT_ASSET_CLEANUP"} or (
             stage == "PUBLISHED" and data["created_at_ist"][:10] == today
         ):
             return "NO_ISSUES"

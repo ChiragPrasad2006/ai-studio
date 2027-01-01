@@ -269,6 +269,14 @@ def test_kdenlive_editor_failover(tmp_path, monkeypatch, route):
         path.parent.mkdir(exist_ok=True)
         path.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
     monkeypatch.setattr(resolve, "tools", lambda root, episode: ("codex", []))
+    monkeypatch.setattr(
+        resolve, "prepare_short",
+        lambda ctx, ep, clips, work: (
+            [SimpleNamespace(path=clips[0], frames=480, transition=None, scene_idx=1)],
+            ctx.folder / "audio/narration.wav",
+            [],
+        ),
+    )
     ep = SimpleNamespace(
         episode_id="clip",
         scenes=[SimpleNamespace(clip_path="clips/s001.mp4", duration_sec=20)],
@@ -284,6 +292,13 @@ def test_kdenlive_editor_failover(tmp_path, monkeypatch, route):
             json.dumps({
                 "captions": [{"start": 0, "text": "Hello"}],
                 "settings": {"width": 1080, "height": 1920, "fps": {"numerator": 24, "denominator": 1}},
+                "assets": [{"id": "mix", "location": {
+                    "kind": "external", "path": str(tmp_path / "audio/narration.wav"),
+                }}],
+                "tracks": [{"kind": "audio", "clips": [{
+                    "assetId": "mix", "timelineStart": 0, "sourceIn": 0, "sourceOut": 480,
+                    "audio": {"volume": 1, "muted": False},
+                }]}],
             }), encoding="utf-8"
         )
         for name in ("delivery.mp4", "editable.kdenlive", "editable.otio"):
@@ -363,7 +378,7 @@ def test_is_quota_failure_matches_codex_usage_limit():
     assert not is_quota_failure(CommandFailed("codex", 0, stderr="hit your usage limit"))
 
 
-def test_fallback_fill_crop_has_no_pillarbox(tmp_path):
+def test_fallback_fill_crop_has_no_pillarbox(tmp_path, monkeypatch):
     import subprocess
     import numpy as np
     from PIL import Image
@@ -401,8 +416,12 @@ def test_fallback_fill_crop_has_no_pillarbox(tmp_path):
         commands.append([str(a) for a in argv])
         subprocess.run([str(a) for a in argv], cwd=cwd, check=True)
 
-    ctx = SimpleNamespace(folder=tmp_path, run=run_cmd)
-    ep = SimpleNamespace(scenes=[SimpleNamespace(duration_sec=0.25)])
+    ctx = SimpleNamespace(root=tmp_path, folder=tmp_path, run=run_cmd)
+    ep = SimpleNamespace(story_lane="verified_case", scenes=[SimpleNamespace(duration_sec=0.25)])
+    prepare = resolve.prepare_short
+    monkeypatch.setattr(
+        resolve, "prepare_short", lambda ctx, ep, clips, work: prepare(ctx, ep, clips, work, cues=[]),
+    )
     target = work / "fallback.mp4"
     resolve.assemble_fallback(ctx, ep, [clip], work, target)
     vf = commands[0][commands[0].index("-vf") + 1]
@@ -570,7 +589,7 @@ def test_live_contract_with_offline_adapters(tmp_path, monkeypatch):
         events.append(path)
         if path == "/api/models/switch":
             return {
-                "profile_id": research.PROFILE,
+                "profile_id": payload["profile_id"],
                 "llama_status": {"running": True, "base_url": "http://127.0.0.1:8081"},
             }
         if path == "/api/research/brief":
@@ -632,7 +651,7 @@ def test_live_contract_with_offline_adapters(tmp_path, monkeypatch):
     monkeypatch.setattr(resolve, "run", fixture("EDIT_DONE"))
     adapter = Mock()
     monkeypatch.setattr(review, "PublisherAdapter", adapter)
-    runner.drive(ctx, ep)
+    runner.drive(ctx, ep, skip_asset_cleanup=True)
     assert events[-7:] == [
         "ASSETS_DONE",
         "close_gemini",
@@ -1142,3 +1161,109 @@ def test_resolve_facade_limits_actions_to_owned_project(tmp_path):
     server.project_manager.return_value = {"name": "different"}
     with pytest.raises(PermissionError):
         session.call("resolve_control", "quit", {})
+
+
+def test_nightly_no_issues_preserves_stdout_and_manual_daytime_keeps_guards(
+    tmp_path, monkeypatch, capsys
+):
+    from contextlib import nullcontext
+
+    smoke_dir = tmp_path / "episodes/ui-smoke-0101"
+    smoke_dir.mkdir(parents=True)
+    smoke_ep = Episode(
+        episode_id="ui-smoke-0101",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.now(),
+        stage="AWAIT_APPROVAL",
+    )
+    (smoke_dir / "episode.json").write_text(
+        smoke_ep.model_dump_json(), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        runner, "win_job", lambda: SimpleNamespace(gpu_lease=lambda _: nullcontext())
+    )
+    drive_mock = Mock()
+    monkeypatch.setattr(runner, "drive", drive_mock)
+
+    # Automated --run-nightly stays blocked by pending AWAIT_APPROVAL with exact stdout contract.
+    assert runner.main(["--run-nightly", "--deadline-ist", "07:00"], tmp_path) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "NO_ISSUES"
+    assert "ui-smoke-0101" in captured.err and "AWAIT_APPROVAL" in captured.err
+    drive_mock.assert_not_called()
+
+    # Automated nightly deadline still rejects daytime cutoffs.
+    with pytest.raises(ValueError, match="07:00 IST"):
+        Deadline("23:30", nightly=True)
+
+    # Explicit --manual mints a fresh non-smoke production episode with daytime cutoff.
+    assert (
+        runner.main(
+            ["--manual", "--deadline-ist", "23:30", "--lane", "verified_case"],
+            tmp_path,
+        )
+        == 0
+    )
+    drive_mock.assert_called_once()
+    ctx, ep = drive_mock.call_args.args
+    kwargs = drive_mock.call_args.kwargs
+    assert ep.episode_id.startswith("ep-") and ep.episode_id != "ui-smoke-0101"
+    assert ep.dry_run is False and ep.story_lane == "verified_case"
+    assert kwargs["smoke"] is False
+    assert ctx.deadline.nightly is False
+    assert (ctx.deadline.target.hour, ctx.deadline.target.minute) == (23, 30)
+
+    # Production 15-60s duration gate remains enforced when smoke=False.
+    from pipeline.runtime import StageError
+    from pipeline.schemas import Scene
+
+    short_ep = Episode(
+        episode_id="ep-short",
+        created_at_ist=runner.now(),
+        deadline_ist=ctx.deadline.target,
+        scenes=[
+            Scene(
+                idx=1,
+                phase="A",
+                bg_prompt="b",
+                image_prompt="i",
+                motion_prompt="m",
+                voice_line="v",
+                duration_sec=5.0,
+            )
+        ],
+    )
+    with pytest.raises(StageError) as exc_info:
+        runner.execute(ctx, short_ep, "VIDEO_DONE", smoke=kwargs["smoke"])
+    assert exc_info.value.code == "DURATION_OUT_OF_RANGE"
+
+
+def test_research_retries_across_distinct_seeds(tmp_path):
+    ctx = Mock(folder=tmp_path / "episode", root=runner.ROOT)
+    prompts_seen = []
+
+    def post(path, payload, **kwargs):
+        if path == "/api/models/switch":
+            return {"profile_id": research.PROFILE, "llama_status": {"running": True}}
+        if path == "/api/research/brief":
+            prompts_seen.append(payload["topic"])
+            if len(prompts_seen) == 1:
+                return {"claims": [], "key_findings": []}
+            return {"key_findings": ["Verified story from seed 2"]}
+        return {
+            "verdict": "PRO",
+            "primary_sources": ["https://archives.example.gov/case-2"],
+        }
+
+    ctx.post.side_effect = post
+    ep = Episode(
+        episode_id="ep-multi-seed",
+        created_at_ist=runner.now(),
+        deadline_ist=runner.ManualLimit().target,
+    )
+    research.run(ctx, ep, max_seed_attempts=3)
+    assert len(prompts_seen) == 2
+    assert prompts_seen[0] != prompts_seen[1]
+    assert len(ep.topics_verified) == 1
+    assert ep.topics_verified[0].title == "Verified story from seed 2"
+    assert ep.seed_id == "vc-law-02"

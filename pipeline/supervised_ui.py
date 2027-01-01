@@ -194,7 +194,7 @@ def desktop(ctx, window, stage="ui"):
             mcp.call("ControlStatus", release=True)
 
 
-WINDOWS = {"Gemini", "YouTube Studio", "Instagram"}
+WINDOWS = {"Gemini", "Omni", "YouTube Studio", "Instagram"}
 BLOCKED = re.compile(
     r"captcha|verify (?:your identity|you(?:'re| are) human)|two[- ](?:factor|step)|"
     r"\b2fa\b|verification code|password|sign in|log in|login|security check|"
@@ -270,6 +270,7 @@ class Snapshot:
                     "Taskbar",
                     "Windows Input Experience",
                     "windows-mcp-flash",
+                    "Internal Console Management Window",
                 }
                 for root in roots[1:]
             )
@@ -419,6 +420,7 @@ class SupervisedUI:
         item = before.find(name)
         if item.role not in {
             "button",
+            "link",
             "menu item",
             "menuitem",
             "menu item radio button",

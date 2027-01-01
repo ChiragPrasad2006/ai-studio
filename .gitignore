@@ -251,3 +251,6 @@ Thumbs.db
 /episodes/*
 !/episodes/test_reel_01/
 /.kdenlive-mcp/
+/assets/sfx_cache/
+/assets/alder_wick_voice.wav
+/assets/alder_wick_voice.txt

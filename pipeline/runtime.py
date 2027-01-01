@@ -12,10 +12,20 @@ import threading
 import time
 
 import httpx
+import psutil
 
 from .gpu_mutex import GpuMutex, engines
 
 BASE = "http://127.0.0.1:8000"
+
+
+def require_headless():
+    """Do not close the operator's browser or load the 35B model alongside it."""
+    browsers = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+                "vivaldi.exe", "opera.exe", "gemini.exe", "arc.exe"}
+    for proc in psutil.process_iter(["name"]):
+        if (proc.info["name"] or "").casefold() in browsers:
+            raise RuntimeError("Close browsers and Gemini before headless research")
 
 
 @cache
@@ -88,12 +98,19 @@ class Runtime:
     def check(self):
         remaining = self.remaining()
         if not self.dry:
-            response = self.client.get("/api/studio/status", timeout=min(remaining, 3))
-            health = response.raise_for_status().json()
-            if health.get("stopped") is not False:
-                raise RuntimeError("Operator stop")
-            if health.get("discord") is not True:
-                raise RuntimeError("Discord disconnected")
+            wait_until = time.monotonic() + min(remaining, 15.0)
+            while True:
+                response = self.client.get(
+                    "/api/studio/status", timeout=min(self.remaining(), 3)
+                )
+                health = response.raise_for_status().json()
+                if health.get("stopped") is not False:
+                    raise RuntimeError("Operator stop")
+                if health.get("discord") is True:
+                    break
+                if time.monotonic() >= wait_until:
+                    raise RuntimeError("Discord disconnected")
+                time.sleep(min(1.0, self.remaining()))
             self.remaining()
 
     def post(self, path, data, timeout=320):
@@ -101,6 +118,8 @@ class Runtime:
         if not path.startswith("/api/") or self.dry:
             raise RuntimeError("Unexpected live request")
         if path == "/api/models/switch":
+            if data.get("profile_id") == "qwen35_35b_a3b_think_32k":
+                require_headless()
             if any(name != "llama-server.exe" for name in engines()):
                 raise RuntimeError("Media engine active during model switch")
             self.llm_requested = True

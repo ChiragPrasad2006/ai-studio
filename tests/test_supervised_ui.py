@@ -473,3 +473,55 @@ def test_gemini_launch_and_close_tray_cleanup(tmp_path, monkeypatch):
     tray_proc.kill.assert_called_once()
     other_proc.terminate.assert_not_called()
     other_proc.kill.assert_not_called()
+
+
+def test_gemini_script_retries_once_on_transient_response(tmp_path, monkeypatch):
+    import json
+    from pipeline.schemas import Topic
+    from pipeline.stages import stage_gemini_script as script
+
+    ep = SimpleNamespace(
+        topics_verified=[
+            Topic(title="Story", summary="Summary", primary_sources=["https://example.org"])
+        ]
+    )
+    ctx = Mock(folder=tmp_path, root=tmp_path)
+    ctx.remaining.return_value = 120
+    ctx.post.return_value = {
+        "profile_id": script.PROFILE,
+        "llama_status": {"running": True, "base_url": "http://127.0.0.1:8081"},
+    }
+    valid_payload = json.dumps(
+        {
+            "selected_topic": "Story",
+            "characters": ["Alder Wick"],
+            "scenes": [
+                {
+                    "idx": 1,
+                    "phase": "Opening",
+                    "bg_prompt": "Ship deck",
+                    "image_prompt": "Lantern",
+                    "motion_prompt": "Pan",
+                    "voice_line": "[pause] Mystery.",
+                }
+            ],
+            "publish_metadata": {"title": "Title", "hashtags": ["#story"]},
+        }
+    )
+    closed = []
+    monkeypatch.setattr(script, "close_gemini", lambda: closed.append(True))
+    gemini = Mock()
+    calls = []
+
+    def fake_script(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+        marker = prompt.split("literal marker ")[1].split()[0]
+        return f"{marker}\n{valid_payload}"
+
+    gemini.script.side_effect = fake_script
+    monkeypatch.setattr(script.GeminiUIAdapter, "open", lambda _, **kw: nullcontext(gemini))
+    script.run(ctx, ep)
+    assert len(calls) == 2 and closed == [True]
+    assert ep.selected_topic == "Story"

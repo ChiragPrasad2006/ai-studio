@@ -1,0 +1,19 @@
+{
+  "window": "Gemini",
+  "mode": "Deselect Videos",
+  "new_scene": "New chat",
+  "sidebar_expand": "Open sidebar",
+  "tools_button": "Upload and tools",
+  "create_video_item": "Create video",
+  "deselect_images": "Deselect Images",
+  "aspect_ratio_prefix": "Aspect ratio,",
+  "aspect_ratio_portrait": "Portrait (9:16)",
+  "format_prefix": "Format,",
+  "format_video": "Video",
+  "composer": "Enter a prompt for Gemini",
+  "attachment": "Remove attachment",
+  "generate": "Send message",
+  "generating": "Stop response",
+  "download": "Download video",
+  "retryable": "having a hard time fulfilling your request"
+}

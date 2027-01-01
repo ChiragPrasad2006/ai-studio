@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any
 
 STUDIO_ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(STUDIO_ROOT))
 CACHE_ROOT = STUDIO_ROOT / ".cache"
 for _sub in ("hf", "torch", "pip", "uv", "tmp"):
     (CACHE_ROOT / _sub).mkdir(parents=True, exist_ok=True)
@@ -116,7 +118,8 @@ def _inject_workflow(
             title = str(node.get("_meta", {}).get("title", "")).lower()
             if "negative" in title:
                 if negative_prompt:
-                    inputs["text"] = negative_prompt
+                    # Preserve the workflow's face/identity exclusions for custom shots.
+                    inputs["text"] = f"{inputs['text']}, {negative_prompt}"
             else:
                 inputs["text"] = prompt
 
@@ -364,7 +367,10 @@ def main() -> int:
     args = parser.parse_args()
 
     payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
-    result = asyncio.run(_run_batch(payload))
+    from pipeline.gpu_mutex import standalone_gpu
+
+    with standalone_gpu():
+        result = asyncio.run(_run_batch(payload))
 
     out_path = Path(args.output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)

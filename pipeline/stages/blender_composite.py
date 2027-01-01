@@ -31,7 +31,7 @@ def composite(ctx, ep, work, codex, cli):
     for i, scene in shots:
         if scene.absolute() != scene.resolve(strict=True):
             raise ValueError("Unsafe Blender scene")
-        ctx.gpu.wait_free(min_free_mb=6656)
+        ctx.gpu.wait_free()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

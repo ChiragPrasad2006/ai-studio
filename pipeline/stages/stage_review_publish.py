@@ -59,7 +59,7 @@ def publish(ctx, ep, platform=None):
         return
     if status != "APPROVED":
         raise PermissionError("Explicit Discord approval required")
-    targets = ("youtube", "instagram")
+    targets = ("instagram", "youtube") if ep.story_lane == "original_format" else ("youtube", "instagram")
     if not platform:
         platform = next(
             (name for name in targets if ep.publishing.get(name) != "CONFIRMED"), None

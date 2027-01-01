@@ -6,6 +6,8 @@ import sys
 import wave
 from pathlib import Path
 
+from workers.voice_audio import polish_scene, trim_speech
+
 
 CUE = re.compile(r"\[([^\[\]\r\n]+)\]")
 PAUSE = re.compile(r"(pause|silence|beat)(?:\s*[: ]\s*(\d+(?:\.\d+)?)\s*s?)?", re.I)
@@ -61,7 +63,7 @@ def write_wav(path, rate, pcm):
         stream.writeframes(pcm)
 
 
-def generate(folder, lines):
+def generate(folder, lines, *, scene_slot=None):
     from workers import tts_worker as tts
 
     batches = {idx: parts(line) for idx, line in lines.items()}
@@ -74,26 +76,28 @@ def generate(folder, lines):
                 )
     beats_dir = folder / "beats"
     beats_dir.mkdir(exist_ok=True)
-    try:
-        output = tts._synthesize_qwen3(
-            beats, beats_dir, folder, "custom", "Ryan", None, None
-        )
-        items = output["beats"]
-        backend = "qwen3"
-    except (RuntimeError, FileNotFoundError):
-        items = tts._synthesize_kokoro(beats, beats_dir)
-        backend = "kokoro"
+    output = tts._synthesize_qwen3(
+        beats, beats_dir, folder, "clone", "Ryan", None, None
+    )
+    if output.get("warning"):
+        print(output["warning"])
+    items = output["beats"]
     if len(items) != len(beats):
         raise ValueError("Incomplete TTS batch")
     spoken = iter(items)
     rate = None
+    last_scene = next(reversed(batches))
     for idx, batch in batches.items():
         audio = []
         for kind, value, _ in batch:
             if kind != "speech":
                 audio.append((kind, value))
                 continue
-            with wave.open(next(spoken)["wav_path"], "rb") as source:
+            wav = Path(next(spoken)["wav_path"])
+            with wave.open(str(wav), "rb") as source:
+                sample_rate = source.getframerate()
+            trim_speech(wav, sample_rate)
+            with wave.open(str(wav), "rb") as source:
                 rate = rate or source.getframerate()
                 if (
                     source.getnchannels(),
@@ -108,8 +112,11 @@ def generate(folder, lines):
         )
         if not pcm:
             raise ValueError("Empty speech waveform")
-        write_wav(folder / f"s{idx:03d}.wav", rate, pcm)
-    print(backend)
+        raw = beats_dir / f"scene_{idx:03d}.wav"
+        write_wav(raw, rate, pcm)
+        polish_scene(
+            raw, folder / f"s{idx:03d}.wav", final=idx == last_scene, slot_seconds=scene_slot
+        )
 
 
 def captions(folder, indices, initial_prompt=None):
@@ -164,5 +171,7 @@ if __name__ == "__main__":
             (folder / "input.json").read_text(encoding="utf-8")
         ).items()
     }
-    generate(folder, lines)
+    layout = folder / "layout.json"
+    settings = json.loads(layout.read_text(encoding="utf-8")) if layout.is_file() else {}
+    generate(folder, lines, scene_slot=settings.get("scene_slot"))
     captions(folder, lines)

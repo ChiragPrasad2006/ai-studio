@@ -42,7 +42,7 @@
   "6": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "plastic skin, waxy skin, airbrushed, CGI, 3d render, synthetic texture, oversaturated, gibberish text, garbled text, distorted letters, illegible signage, watermark, logo, blurry, distorted anatomy, extra fingers, deformed hands, jitter, flicker, low quality, jpeg artifacts",
+      "text": "eye distortion, crossed eyes, drooping eyelids, face deformation, photorealistic human face, changing identity, warping glasses, morphing, flickering, plastic skin, waxy skin, airbrushed, synthetic texture, oversaturated, gibberish text, garbled text, distorted letters, illegible signage, watermark, logo, blurry, distorted anatomy, extra fingers, deformed hands, jitter, flicker, low quality, jpeg artifacts",
       "clip": ["2", 0]
     },
     "_meta": { "title": "Negative Prompt" }

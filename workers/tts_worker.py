@@ -4,7 +4,7 @@ Supports:
   --backend auto|qwen3|kokoro
     - qwen3 (default): Launches workers/qwen3_tts_runner.py inside
       ComfyUI\\.venv\\Scripts\\python.exe as an isolated GPU
-      subprocess (Qwen3-TTS-12Hz-1.7B-CustomVoice or 1.7B-Base with --mode clone),
+      subprocess (Qwen3-TTS-12Hz-1.7B-Base with a fixed voice anchor by default),
       so Windows guarantees 100% VRAM/RAM cleanup on exit.
     - kokoro: CPU-only kokoro-onnx (0 GB VRAM) fallback.
 
@@ -40,6 +40,11 @@ import numpy as np
 import pynvml
 from faster_whisper import WhisperModel
 from pydub import AudioSegment
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(STUDIO_ROOT))
+
+from workers.voice_audio import caption_years, polish_scene, pronounce_years, restore_caption_years, trim_speech
 
 COMFY_PYTHON = STUDIO_ROOT / "ComfyUI" / ".venv" / "Scripts" / "python.exe"
 QWEN3_RUNNER = STUDIO_ROOT / "workers" / "qwen3_tts_runner.py"
@@ -167,7 +172,7 @@ def _synthesize_kokoro(
         idx = int(beat.get("shot_index", i))
         raw_text = str(beat["text"]).strip()
         clean_text = TAG_RE.sub("", raw_text).strip() or raw_text
-        samples, sr = kokoro.create(clean_text, voice=voice, speed=speed, lang="en-us")
+        samples, sr = kokoro.create(pronounce_years(clean_text), voice=voice, speed=speed, lang="en-us")
         out_wav = beats_dir / f"beat_{idx:03d}.wav"
         _write_pcm16_wav(out_wav, samples, sr)
         results.append({"shot_index": idx, "text": raw_text, "wav_path": str(out_wav)})
@@ -202,42 +207,46 @@ def _run_faster_whisper_word_timings(
         transcribe_kwargs["initial_prompt"] = initial_prompt.strip()
     segments, info = model.transcribe(str(wav_path), **transcribe_kwargs)
     words: list[dict[str, Any]] = []
+    year_patterns = caption_years(initial_prompt)
     srt_lines: list[str] = []
     cue_idx = 1
 
     for seg in segments:
-        seg_words = list(seg.words or [])
+        seg_words = restore_caption_years(
+            [
+                {
+                    "word": w.word.strip(),
+                    "start": round(float(w.start), 3),
+                    "end": round(float(w.end), 3),
+                    "probability": round(float(w.probability), 3),
+                }
+                for w in (seg.words or [])
+            ],
+            year_patterns,
+        )
         if not seg_words:
+            caption_text = seg.text.strip()
+            for pattern, digits in year_patterns:
+                caption_text = pattern.sub(digits, caption_text)
             srt_lines.append(
                 f"{cue_idx}\n"
                 f"{_format_srt_timestamp(seg.start)} --> {_format_srt_timestamp(seg.end)}\n"
-                f"{seg.text.strip()}\n"
+                f"{caption_text}\n"
             )
             cue_idx += 1
             continue
 
-        group: list[Any] = []
-        for w in seg_words:
-            words.append({
-                "word": w.word.strip(),
-                "start": round(float(w.start), 3),
-                "end": round(float(w.end), 3),
-                "probability": round(float(w.probability), 3),
-            })
-            group.append(w)
-            if len(group) >= 2 or w.word.strip().endswith((".", "!", "?", ",")):
-                start_ts = _format_srt_timestamp(float(group[0].start))
-                end_ts = _format_srt_timestamp(float(group[-1].end))
-                caption_text = " ".join(x.word.strip() for x in group).strip()
+        words.extend(seg_words)
+        group = []
+        for idx, word in enumerate(seg_words):
+            group.append(word)
+            if len(group) >= 2 or word["word"].endswith((".", "!", "?", ",")) or idx == len(seg_words) - 1:
+                start_ts = _format_srt_timestamp(group[0]["start"])
+                end_ts = _format_srt_timestamp(group[-1]["end"])
+                caption_text = " ".join(item["word"] for item in group)
                 srt_lines.append(f"{cue_idx}\n{start_ts} --> {end_ts}\n{caption_text}\n")
                 cue_idx += 1
                 group = []
-        if group:
-            start_ts = _format_srt_timestamp(float(group[0].start))
-            end_ts = _format_srt_timestamp(float(group[-1].end))
-            caption_text = " ".join(x.word.strip() for x in group).strip()
-            srt_lines.append(f"{cue_idx}\n{start_ts} --> {end_ts}\n{caption_text}\n")
-            cue_idx += 1
 
     srt_path.parent.mkdir(parents=True, exist_ok=True)
     srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
@@ -261,7 +270,7 @@ def main() -> int:
         default="auto",
         help="TTS backend: qwen3 (GPU CustomVoice/Clone), kokoro (CPU 0GB VRAM), or auto (qwen3 -> kokoro)",
     )
-    parser.add_argument("--mode", choices=["custom", "clone"], default="custom", help="Qwen3-TTS mode")
+    parser.add_argument("--mode", choices=["custom", "clone"], default="clone", help="Qwen3-TTS mode")
     parser.add_argument("--speaker", default="Ryan", help="Qwen3-TTS CustomVoice speaker")
     parser.add_argument("--voice", default="af_heart", help="Kokoro voice ID (default: af_heart)")
     parser.add_argument("--speed", type=float, default=1.0, help="Kokoro speaking speed")
@@ -285,22 +294,27 @@ def main() -> int:
     active_backend = "kokoro"
 
     if backend_req in ("auto", "qwen3"):
+        from pipeline.gpu_mutex import standalone_gpu
+
         try:
-            qwen_meta = _synthesize_qwen3(
-                beats=beats,
-                beats_dir=beats_dir,
-                ep_audio_dir=ep_audio_dir,
-                mode=mode,
-                speaker=speaker,
-                ref_audio_path=ref_audio_path,
-                ref_text=ref_text,
-            )
+            with standalone_gpu():
+                qwen_meta = _synthesize_qwen3(
+                    beats=beats,
+                    beats_dir=beats_dir,
+                    ep_audio_dir=ep_audio_dir,
+                    mode=mode,
+                    speaker=speaker,
+                    ref_audio_path=ref_audio_path,
+                    ref_text=ref_text,
+                )
             beat_items = qwen_meta["beats"]
             peak_vram_mb = float(qwen_meta.get("peak_vram_mb", 0.0))
             elapsed_sec = float(qwen_meta.get("elapsed_sec", 0.0))
             active_backend = "qwen3"
+            if qwen_meta.get("warning"):
+                print(f"WARNING: {qwen_meta['warning']}", file=sys.stderr)
         except Exception as exc:
-            if backend_req == "qwen3":
+            if backend_req == "qwen3" or mode == "clone":
                 raise
             print(f"Qwen3-TTS failed ({exc}); falling back to kokoro CPU.", file=sys.stderr)
             beat_items = _synthesize_kokoro(
@@ -323,7 +337,12 @@ def main() -> int:
     cursor_sec = 0.0
 
     for i, item in enumerate(beat_items):
-        seg = AudioSegment.from_wav(item["wav_path"])
+        wav = Path(item["wav_path"])
+        with wave.open(str(wav), "rb") as stream:
+            rate = stream.getframerate()
+        trim_speech(wav, rate)
+        polish_scene(wav, wav, final=i == len(beat_items) - 1)
+        seg = AudioSegment.from_wav(wav)
         dur_sec = len(seg) / 1000.0
         start_sec = cursor_sec
         combined += seg
@@ -343,7 +362,10 @@ def main() -> int:
 
     srt_path = ep_audio_dir / "captions.srt"
     timings_json = ep_audio_dir / "timings.json"
-    whisper_info = _run_faster_whisper_word_timings(narration_wav, srt_path, timings_json)
+    whisper_prompt = " ".join(TAG_RE.sub(" ", str(beat["text"])).strip() for beat in beats)
+    whisper_info = _run_faster_whisper_word_timings(
+        narration_wav, srt_path, timings_json, initial_prompt=whisper_prompt
+    )
 
     # Wait briefly for Windows WDDM/CUDA to release VRAM back below 500 MB
     deadline = time.monotonic() + 10.0

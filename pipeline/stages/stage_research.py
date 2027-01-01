@@ -18,6 +18,7 @@ DEFAULT_LANE = "verified_case"
 VALID_LANES = ("verified_case", "original_format")
 MAX_CANDIDATES = 5
 MAX_VERIFY_ATTEMPTS = 8
+MAX_SEED_ATTEMPTS = 3
 VERIFIED_QUOTE_VERDICTS = frozenset({"VERIFIED", "SUPPORTED"})
 REJECTED_VERDICTS = frozenset(
     {"CON", "REFUTED", "CONTRADICTED", "FALSE", "INSUFFICIENT_EVIDENCE"}
@@ -28,7 +29,8 @@ _META_ERROR_RE = re.compile(
     r"UnsafeURLError|returned status for this invocation|HTTPStatusError|"
     r"Traceback|Could not resolve hostname|page_not_fetched|tool_call|"
     r"evidencelens\.pages\.dev|"
-    r"no primary evidence could be fetched|due to tool failure",
+    r"no primary evidence could be fetched|due to tool failure|"
+    r"^(?:each|all five|five distinct|the five)\b.{0,80}\b(?:case|cases|stories|entries)\b",
     re.IGNORECASE,
 )
 
@@ -127,9 +129,10 @@ def history(ctx):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
-def select_seed(ctx, ep, lane):
+def select_seed(ctx, ep, lane, *, exclude=()):
     seeds = load_seed_bank(ctx)[lane]
     records = history(ctx)
+    excluded = set(exclude)
     used_in_order = [
         row["seed_id"]
         for row in records
@@ -138,13 +141,14 @@ def select_seed(ctx, ep, lane):
         and row.get("lane", lane) == lane
         and row.get("episode_id") != ep.episode_id
     ]
-    used = set(used_in_order)
+    used = set(used_in_order) | excluded
     for seed in seeds:
         if seed["id"] not in used:
             return seed
     # All seeds used in this lane: wrap around to the least-recently-used seed.
+    pool = [seed for seed in seeds if seed["id"] not in excluded] or seeds
     last_seen = {sid: idx for idx, sid in enumerate(used_in_order)}
-    return min(seeds, key=lambda seed: last_seen.get(seed["id"], -1))
+    return min(pool, key=lambda seed: last_seen.get(seed["id"], -1))
 
 
 def record_seed_used(ctx, ep, seed_id, lane):
@@ -168,11 +172,36 @@ def record_seed_used(ctx, ep, seed_id, lane):
     save(ctx.folder.parent / "history.json", records)
 
 
-def remember(ctx, ep):
+def next_lane(root):
+    folder = root / "episodes"
+    history_path = folder / "history.json"
+    rows = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
+    for row in reversed(rows):
+        if not isinstance(row, dict) or row.get("lane") not in VALID_LANES:
+            continue
+        if "completed" in row and row["completed"] is not True:
+            continue
+        if "completed" not in row:
+            # Legacy history also contains failed seed reservations and UI smoke tests.
+            key = row.get("episode_id", "")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key) or "smoke" in key.lower():
+                continue
+            path = folder / key / "episode.json"
+            if not path.is_file() or path.resolve() != path.absolute():
+                continue
+            prior = json.loads(path.read_text(encoding="utf-8"))
+            if prior.get("dry_run") or prior.get("stage") not in {"AWAIT_APPROVAL", "PUBLISHED"}:
+                continue
+        return "original_format" if row["lane"] == "verified_case" else "verified_case"
+    return DEFAULT_LANE
+
+
+def remember(ctx, ep, *, completed=False):
     topic = next(t for t in ep.topics_verified if t.title == ep.selected_topic)
     records = history(ctx)
     entry = {
         "episode_id": ep.episode_id,
+        "completed": completed,
         "title": topic.title,
         "primary_sources": topic.primary_sources,
         "secondary_sources": topic.secondary_sources,
@@ -182,7 +211,10 @@ def remember(ctx, ep):
     }
     for index, row in enumerate(records):
         if isinstance(row, dict) and row.get("episode_id") == ep.episode_id:
-            records[index] = {**row, **entry}
+            if completed:
+                records.append({**records.pop(index), **entry})
+            else:
+                records[index] = {**row, **entry}
             break
     else:
         records.append(entry)
@@ -377,68 +409,79 @@ def _run_original_format(ctx, ep, seed, discovery, seen):
     return topics
 
 
-def run(ctx, ep, *, lane=None):
+def run(ctx, ep, *, lane=None, max_seed_attempts=1):
     active_lane = resolve_lane(lane or getattr(ep, "story_lane", None))
     start_worker(ctx)
-    seed = select_seed(ctx, ep, active_lane)
-    record_seed_used(ctx, ep, seed["id"], active_lane)
-    ep.story_lane = active_lane
-    ep.seed_id = seed["id"]
-    discovery = brief(ctx, seed["prompt"])
     seen = _seen_keys(ctx, ep)
-
-    if active_lane == "original_format":
-        ep.topics_verified = _run_original_format(ctx, ep, seed, discovery, seen)
-        return
-
-    candidates = []
-    for claim in discovery.get("claims") or []:
-        if not isinstance(claim, dict):
-            continue
-        text = str(claim.get("claim") or "")
-        urls = [str(u) for u in (claim.get("source_urls") or []) if u]
-        if _is_meta_error(text, *urls):
-            continue
-        candidates.append(text)
-    for item in discovery.get("key_findings") or []:
-        text = str(item or "")
-        if _is_meta_error(text):
-            continue
-        candidates.append(text)
-    topics = []
+    tried_seeds = set()
     saw_primary_403 = False
-    for title in list(dict.fromkeys(c.strip() for c in candidates if c.strip()))[:MAX_VERIFY_ATTEMPTS]:
-        if title.casefold().rstrip("/") in seen or _is_meta_error(title):
-            continue
-        report = ctx.post(
-            "/api/research/verify",
-            {"claim": title, "depth": "standard", "max_sources": 5},
-        )
-        if report.get("error"):
-            raise RuntimeError("EvidenceLens verification failed")
-        topic, hit_403 = _evaluate_candidate(title, report, seed["id"], active_lane, seen)
-        if hit_403:
-            saw_primary_403 = True
-        if topic is None:
-            continue
-        seen.add(topic.title.strip().casefold().rstrip("/"))
-        for url in (*topic.primary_sources, *topic.secondary_sources):
-            seen.add(url.casefold().rstrip("/"))
-        topics.append(topic)
-        if len(topics) == MAX_CANDIDATES:
-            break
+    attempts = max(1, int(max_seed_attempts))
 
-    if not topics:
-        code = "PRIMARY_403_ONLY" if saw_primary_403 else "NO_CORROBORATED_STORIES"
-        raise StageError(code, "No candidate passed tiered corroboration gate")
-    topics.sort(
-        key=lambda t: (
-            -TIER_RANK[t.corroboration_tier],
-            -t.verified_quotes,
-            -t.distinct_domains,
-        )
-    )
-    ep.topics_verified = topics[:MAX_CANDIDATES]
+    for _ in range(attempts):
+        ctx.check()
+        seed = select_seed(ctx, ep, active_lane, exclude=tried_seeds)
+        tried_seeds.add(seed["id"])
+        record_seed_used(ctx, ep, seed["id"], active_lane)
+        ep.story_lane = active_lane
+        ep.seed_id = seed["id"]
+        discovery = brief(ctx, seed["prompt"])
+
+        if active_lane == "original_format":
+            try:
+                ep.topics_verified = _run_original_format(ctx, ep, seed, discovery, seen)
+                return
+            except StageError:
+                continue
+
+        candidates = []
+        for claim in discovery.get("claims") or []:
+            if not isinstance(claim, dict):
+                continue
+            text = str(claim.get("claim") or "")
+            urls = [str(u) for u in (claim.get("source_urls") or []) if u]
+            if _is_meta_error(text, *urls):
+                continue
+            candidates.append(text)
+        for item in discovery.get("key_findings") or []:
+            text = str(item or "")
+            if _is_meta_error(text):
+                continue
+            candidates.append(text)
+        topics = []
+        for title in list(dict.fromkeys(c.strip() for c in candidates if c.strip()))[:MAX_VERIFY_ATTEMPTS]:
+            if title.casefold().rstrip("/") in seen or _is_meta_error(title):
+                continue
+            report = ctx.post(
+                "/api/research/verify",
+                {"claim": title, "depth": "standard", "max_sources": 5},
+            )
+            if report.get("error"):
+                raise RuntimeError("EvidenceLens verification failed")
+            topic, hit_403 = _evaluate_candidate(title, report, seed["id"], active_lane, seen)
+            if hit_403:
+                saw_primary_403 = True
+            if topic is None:
+                continue
+            seen.add(topic.title.strip().casefold().rstrip("/"))
+            for url in (*topic.primary_sources, *topic.secondary_sources):
+                seen.add(url.casefold().rstrip("/"))
+            topics.append(topic)
+            if len(topics) == MAX_CANDIDATES:
+                break
+
+        if topics:
+            topics.sort(
+                key=lambda t: (
+                    -TIER_RANK[t.corroboration_tier],
+                    -t.verified_quotes,
+                    -t.distinct_domains,
+                )
+            )
+            ep.topics_verified = topics[:MAX_CANDIDATES]
+            return
+
+    code = "PRIMARY_403_ONLY" if saw_primary_403 else "NO_CORROBORATED_STORIES"
+    raise StageError(code, "No candidate passed tiered corroboration gate")
 
 
 def refresh(ctx):

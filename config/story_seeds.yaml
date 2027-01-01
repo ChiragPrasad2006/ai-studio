@@ -10,110 +10,115 @@ lanes:
     - id: vc-law-01
       category: bizarre_law
       prompt: >-
-        Find 5 distinct, bizarre real-world municipal or national laws that are
-        still on the books or were repealed after a surprising incident, each
+        Find 1 well-documented, bizarre real-world municipal or national law
+        that is still on the books or was repealed after a surprising incident,
         with a specific jurisdiction, year, and documented enforcement or repeal
-        outcome. Provide one self-contained claim per story. Avoid personal
-        identifiers of private individuals.
+        outcome. Corroborate it with 2-3 distinct credible sources and quote
+        exact verbatim facts. Avoid personal identifiers of private individuals.
     - id: vc-law-02
       category: bizarre_law
       prompt: >-
-        Find 5 distinct cases where an unusual local ordinance, zoning rule, or
-        tax loophole produced an unexpected legal ruling or public dispute.
-        Give the city or country, year, rule involved, and concrete outcome,
-        one self-contained claim per story. Avoid private personal identifiers.
+        Find 1 well-documented case where an unusual local ordinance, zoning
+        rule, or tax loophole produced an unexpected legal ruling or public
+        dispute. Give the city or country, year, rule involved, and concrete
+        outcome, corroborated by 2-3 distinct credible sources. Avoid private
+        personal identifiers.
     - id: vc-law-03
       category: bizarre_law
       prompt: >-
-        Find 5 distinct historical or modern bans on everyday objects, games,
-        foods, or imports that triggered an absurd workaround or repeal. Cite
-        the jurisdiction, exact item, timeframe, and reversal or outcome, one
-        self-contained claim per story. Avoid private personal identifiers.
+        Find 1 well-documented historical or modern ban on an everyday object,
+        game, food, or import that triggered an absurd workaround or repeal.
+        Cite the jurisdiction, exact item, timeframe, and reversal or outcome,
+        corroborated by 2-3 distinct credible sources. Avoid private personal
+        identifiers.
     - id: vc-surv-01
       category: survival
       prompt: >-
-        Find 5 distinct, documented real-world survival stories where someone
-        survived extreme isolation at sea, in a desert, or underground for days
-        or weeks using an unexpected technique or object. Include place, year,
-        duration, and rescue outcome, one self-contained claim per story.
+        Find 1 well-documented real-world survival story where someone survived
+        extreme isolation at sea, in a desert, or underground for days or weeks
+        using an unexpected technique or object. Include place, exact year,
+        duration, and rescue outcome, corroborated by 2-3 distinct sources.
     - id: vc-surv-02
       category: survival
       prompt: >-
-        Find 5 distinct historical aviation, maritime, or polar expedition
-        survival cases with verified rescue reports and a counterintuitive
-        decision that kept survivors alive. Include year, location, count of
-        survivors, and outcome, one self-contained claim per story.
+        Find 1 well-documented historical aviation, maritime, or polar
+        expedition survival case with verified rescue reports and a
+        counterintuitive decision that kept survivors alive. Include exact year,
+        location, count of survivors, and outcome, corroborated by 2-3 distinct
+        sources.
     - id: vc-surv-03
       category: survival
       prompt: >-
-        Find 5 distinct documented cases of workers, miners, or hikers rescued
-        after an unlikely communications breakthrough or accidental discovery
-        revealed their location. Include year, region, elapsed time, and rescue
-        method, one self-contained claim per story.
+        Find 1 well-documented case of workers, miners, or hikers rescued after
+        an unlikely communications breakthrough or accidental discovery revealed
+        their location. Include exact year, region, elapsed time, and rescue
+        method, corroborated by 2-3 distinct sources.
     - id: vc-disp-01
       category: disappearance
       prompt: >-
-        Find 5 distinct, well-documented unsolved disappearances of historic
-        vessels, aircraft, or lighthouse/expedition crews where investigators
-        recovered physical logs or wreckage clues. Include name, year, location,
-        and last verified evidence, one self-contained claim per story.
+        Find 1 well-documented unsolved disappearance of a historic vessel,
+        aircraft, or lighthouse/expedition crew where investigators recovered
+        physical logs or wreckage clues. Include name, exact year, location,
+        and last verified evidence, corroborated by 2-3 distinct sources.
     - id: vc-disp-02
       category: disappearance
       prompt: >-
-        Find 5 distinct documented historical disappearances or cold cases that
-        later turned up an unexpected verified physical clue decades afterward,
-        such as a recovered message, wreckage site, or archival record. Include
-        year, location, and clue found, one self-contained claim per story.
+        Find 1 well-documented historical disappearance or cold case that later
+        turned up an unexpected verified physical clue decades afterward, such
+        as a recovered message, wreckage site, or archival record. Include exact
+        year, location, and clue found, corroborated by 2-3 distinct sources.
     - id: vc-disp-03
       category: disappearance
       prompt: >-
-        Find 5 distinct public unsolved disappearance cases involving famous
-        artworks, royal treasures, scientific artifacts, or entire ghost-town
-        settlements recorded in museum, archive, or government reports. Give
-        place, year, and documented mystery, one self-contained claim per story.
+        Find 1 well-documented public unsolved disappearance involving a famous
+        artwork, royal treasure, scientific artifact, or abandoned settlement
+        recorded in museum, archive, or government reports. Give place, exact
+        year, and documented mystery, corroborated by 2-3 distinct sources.
     - id: vc-heist-01
       category: art_heist
       prompt: >-
-        Find 5 distinct museum or gallery art heists involving an audacious
-        disguise, hidden blueprint, or absurdly simple escape, with verifiable
-        reporting on the museum, year, missing work, and whether it was
-        recovered. One self-contained claim per story.
+        Find 1 well-documented museum or gallery art heist involving an
+        audacious disguise, hidden blueprint, or absurdly simple escape, with
+        verifiable reporting on the museum, exact year, missing work, and
+        recovery status from 2-3 distinct credible sources.
     - id: vc-heist-02
       category: art_heist
       prompt: >-
-        Find 5 distinct historical thefts of rare books, manuscripts, jewels,
-        or museum fossils where a minor clerical mistake or bizarre recovery
-        exposed the crime. Include institution, year, item, and outcome, one
-        self-contained claim per story.
+        Find 1 well-documented historical theft of rare books, manuscripts,
+        jewels, or museum fossils where a minor clerical mistake or bizarre
+        recovery exposed the crime. Include institution, exact year, item, and
+        outcome, corroborated by 2-3 distinct credible sources.
     - id: vc-heist-03
       category: art_heist
       prompt: >-
-        Find 5 distinct art forgery scandals exposed by modern forensic science,
-        pigment chemistry, or an anachronistic detail in the painting or
-        provenance record. Include museum or market context, year exposed, and
-        verifiable finding, one self-contained claim per story.
+        Find 1 well-documented art forgery scandal exposed by modern forensic
+        science, pigment chemistry, or an anachronistic detail in the painting
+        or provenance record. Include museum or market context, exact year
+        exposed, and verifiable finding from 2-3 distinct sources.
     - id: vc-disp-case-01
       category: court_consumer_dispute
       prompt: >-
-        Find 5 distinct, bizarre real-world consumer or contract disputes
+        Find 1 well-documented bizarre real-world consumer or contract dispute
         covered by public reporting or court summaries where fine print, a
         promotional giveaway, or a pricing typo triggered an unexpected payout
-        or ruling. Avoid private personal identifiers. One self-contained claim
-        per story.
+        or ruling. Avoid private personal identifiers. Corroborate with 2-3
+        distinct credible sources.
     - id: vc-disp-case-02
       category: court_consumer_dispute
       prompt: >-
-        Find 5 distinct real landlord-tenant, HOA, airline compensation, or
-        warranty disputes with public reporting where an overlooked statute or
+        Find 1 well-documented real landlord-tenant, HOA, airline compensation,
+        or warranty dispute with public reporting where an overlooked statute or
         unusual evidence overturned the expected result. Include jurisdiction,
-        amount or stake, and outcome. Avoid private personal identifiers.
+        stake, and outcome from 2-3 distinct sources. Avoid private personal
+        identifiers.
     - id: vc-disp-case-03
       category: court_consumer_dispute
       prompt: >-
-        Find 5 distinct corporate trademark, copyright, or product-naming court
-        disputes with surprising public outcomes, such as a tiny business
+        Find 1 well-documented corporate trademark, copyright, or product-naming
+        court dispute with a surprising public outcome, such as a tiny business
         beating a giant brand or an unexpected legal definition deciding the
-        case. Include year, jurisdiction, and outcome, one claim per story.
+        case. Include exact year, jurisdiction, and outcome from 2-3 distinct
+        sources.
 
   original_format:
     - id: of-town-01

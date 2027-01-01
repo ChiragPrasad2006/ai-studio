@@ -1,6 +1,9 @@
 """Single-card gate. The calibrated 7 GiB requirement is 7168 MiB."""
 
+import os
+import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 import psutil
 import pynvml
@@ -17,8 +20,16 @@ def free_mb():
         pynvml.nvmlShutdown()
 
 
-def engines():
+def engines(*, exclude_pid=None):
     for proc in psutil.process_iter(["name", "cmdline"]):
+        if proc.pid == exclude_pid:
+            continue
+        if exclude_pid == os.getpid() and proc.pid == os.getppid():
+            # Windows venv launchers wait for the real interpreter with the
+            # same command line. They are not a second CUDA worker.
+            args = proc.info["cmdline"] or []
+            if args and Path(args[0]) == Path(sys.executable) and args[1:] == sys.orig_argv[1:]:
+                continue
         name = (proc.info["name"] or "").casefold()
         if name in {
             "llama-server.exe", "resolve.exe", "comfyui.exe", "wan.exe",
@@ -43,6 +54,17 @@ def engines():
                         yield "ComfyUI"
                 except psutil.NoSuchProcess:
                     continue
+
+
+@contextmanager
+def standalone_gpu():
+    """Share the studio GPU lock when there is no episode Runtime."""
+    from .runtime import win_job
+
+    with win_job().gpu_lease():
+        if list(engines(exclude_pid=os.getpid())) or free_mb() < MIN_FREE:
+            raise RuntimeError(f"Engine still active or less than {MIN_FREE} MiB free")
+        yield
 
 
 class GpuMutex:

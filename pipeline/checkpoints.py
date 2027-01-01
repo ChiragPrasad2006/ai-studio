@@ -21,6 +21,7 @@ def snapshot(ep, stage):
         return [t.model_dump() for t in ep.topics_verified], ["topics_verified.json"]
     if stage == "SCRIPT_DONE":
         return {
+            **({"series": [ep.series_slug, ep.part_idx, ep.total_parts]} if ep.series_slug else {}),
             "selected_topic": ep.selected_topic,
             "characters": ep.characters,
             "gemini_marker": ep.gemini_marker,
@@ -42,7 +43,7 @@ def snapshot(ep, stage):
     if stage == "ASSETS_DONE":
         return None, [
             ep.character_sheet,
-            *(p for s in ep.scenes for p in (s.bg_path, s.keyframe_path)),
+            *(p for s in ep.scenes for p in (s.bg_path, s.keyframe_path) if p),
         ]
     if stage == "AUDIO_DONE":
         return [s.duration_sec for s in ep.scenes], [

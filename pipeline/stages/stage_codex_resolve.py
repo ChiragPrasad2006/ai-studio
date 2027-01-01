@@ -3,10 +3,16 @@
 import json
 import re
 import shutil
+import subprocess
 from pathlib import Path
 import time
 import tomllib
 
+from pipeline.assembly import (
+    FFMPEG, SHORT_FPS, VIDEO_CODEC, mix_audio, prepare_picture, rain_cue, short_beats,
+    write_playlist,
+)
+from pipeline.assembly import FILL_CROP_FILTER as FILL_CROP_FILTER
 from pipeline.deadline import Cutoff
 from pipeline.runtime import CommandFailed, save
 from .agy_editor import KDENLIVE_TOOLS, PHOTOCRAFT_TOOLS, is_quota_failure, run_helium
@@ -78,9 +84,6 @@ def tools(root, episode):
     return codex, flags
 
 
-FILL_CROP_FILTER = (
-    "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-)
 CAPTION_FILTER = (
     "subtitles=audio/words.srt:"
     "force_style='FontName=Arial,FontSize=19,Bold=1,Outline=2,MarginV=60,Alignment=2'"
@@ -91,39 +94,46 @@ def burn_captions(ctx, intermediate, target):
     ctx.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-n", "-i", intermediate,
          "-map", "0:v:0", "-map", "0:a:0", "-vf", CAPTION_FILTER,
-         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+         "-filter_threads", "2", *VIDEO_CODEC,
          "-c:a", "copy", "-movflags", "+faststart", target],
         cwd=ctx.folder,
     )
 
 
-def assemble_fallback(ctx, ep, clips, work, target):
-    # Same normalize/concatenate/mux assembly as the studio FFmpeg renderer.
-    # Use the stage's measured scene durations and supervised subprocesses.
-    elapsed = previous_frame = 0
-    for index, (clip, scene) in enumerate(zip(clips, ep.scenes, strict=True)):
-        elapsed += scene.duration_sec
-        end_frame = round(elapsed * 24)
-        frames = end_frame - previous_frame
-        if frames <= 0:
-            raise ValueError("A clip is shorter than one output frame")
-        previous_frame = end_frame
-        ctx.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-n", "-i", clip, "-an", "-vf",
-             f"{FILL_CROP_FILTER},"
-             "fps=24,setsar=1,eq=contrast=1.08:saturation=1.12,tpad=stop_mode=clone:stop_duration=0.1",
-             "-frames:v", str(frames), "-c:v", "libx264", "-preset", "fast",
-             "-pix_fmt", "yuv420p", work / f"clip{index}.mp4"]
-        )
-    concat = work / "clips.txt"
-    concat.write_text(
-        "".join(f"file clip{index}.mp4\n" for index in range(len(clips))), encoding="ascii",
+def prepare_short(ctx, ep, clips, work, *, cues=None):
+    if cues is None:
+        from pipeline.sfx_library import cues_for
+
+        cues = cues_for(ctx, ep)
+    cues = cues or [rain_cue(ctx.root)]
+    beats = list(short_beats(ep.scenes, cues, ep.story_lane))
+    segments = prepare_picture(
+        ctx, clips, beats, SHORT_FPS, 0.25, work, lane=ep.story_lane,
     )
+    staged_cues = []
+    for index, cue in enumerate(cues):
+        source = Path(cue["path"])
+        if source.resolve() != source or not source.is_relative_to(ctx.root) or not source.is_file():
+            raise ValueError("Unsafe sound effect")
+        staged = work / f"sfx-{index:03d}.wav"
+        shutil.copyfile(source, staged)
+        staged_cues.append({**cue, "path": staged.as_posix()})
+    master = work / "narration-mix.wav"
+    mix_audio(
+        ctx, ctx.folder / "audio/narration.wav", [scene.duration_sec for scene in ep.scenes],
+        sum(beat.frames for beat in beats) / SHORT_FPS, staged_cues, master,
+    )
+    return segments, master, staged_cues
+
+
+def assemble_fallback(ctx, ep, clips, work, target, *, prepared=None):
+    segments, master, _ = prepared or prepare_short(ctx, ep, clips, work)
+    concat = work / "clips.txt"
+    write_playlist(concat, segments, SHORT_FPS)
     ctx.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "concat", "-i", concat,
-         "-i", ctx.folder / "audio/narration.wav", "-map", "0:v:0", "-map", "1:a:0",
-         "-vf", CAPTION_FILTER, "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-         "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", target],
+        [*FFMPEG, "-f", "concat", "-i", concat, "-i", master,
+         "-map", "0:v:0", "-map", "1:a:0", "-filter_threads", "2", "-vf", CAPTION_FILTER,
+         *VIDEO_CODEC, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target],
         cwd=ctx.folder,
     )
 
@@ -137,7 +147,93 @@ def checked_path(folder, relative):
     return path
 
 
-def primary_edit(ctx, ep, clips, work):
+def check_project_media(project, segments, master):
+    paths = {
+        asset["id"]: Path(asset["location"]["path"])
+        for asset in project["assets"] if asset["location"]["kind"] == "external"
+    }
+    audio, bridges = [], set()
+    required = {segment.path for segment in segments if segment.transition}
+    for track in project["tracks"]:
+        if track["kind"] == "audio" and not track.get("muted"):
+            audio.extend(track["clips"])
+        if track["kind"] == "video" and not track.get("hidden"):
+            bridges.update(
+                (paths.get(clip["assetId"]), clip["timelineStart"], clip["sourceIn"], clip["sourceOut"])
+                for clip in track["clips"] if paths.get(clip["assetId"]) in required
+            )
+    expected, start = set(), 0
+    for segment in segments:
+        if segment.transition:
+            expected.add((segment.path, start, 0, segment.frames))
+        start += segment.frames
+    if bridges != expected:
+        raise ValueError("Kdenlive project moved or omitted a prepared transition")
+    if len(audio) != 1:
+        raise ValueError("Kdenlive project must use one mastered audio clip")
+    clip = audio[0]
+    if (
+        paths.get(clip["assetId"]) != master
+        or (clip["timelineStart"], clip["sourceIn"], clip["sourceOut"]) != (0, 0, start)
+        or clip["audio"]["muted"] or clip["audio"]["volume"] != 1
+    ):
+        raise ValueError("Kdenlive project differs from the supplied audio master")
+
+
+def build_clip_qc_sheets(ep, ep_dir, *, ctx=None):
+    """Render one 1-fps 5x2 JPEG contact sheet per existing scene clip for Stage 5 QA."""
+    ep_dir = Path(ep_dir)
+    qc_dir = ep_dir / "exports" / "qc"
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    if qc_dir.resolve() != (ep_dir / "exports" / "qc").resolve():
+        raise ValueError("Unsafe QC directory")
+    font = Path("C:/Windows/Fonts/arial.ttf")
+    if font.is_file():
+        font_opt = "fontfile='C\\:/Windows/Fonts/arial.ttf':"
+        label = (
+            f"drawtext={font_opt}text='%{{pts\\:flt}}s':x=6:y=6:"
+            "fontsize=16:fontcolor=white:box=1:boxcolor=black@0.65,"
+        )
+    else:
+        label = ""
+    vf = f"fps=1,scale=216:-1,{label}tile=5x2:padding=4:margin=4:color=0x111111"
+    sheets = {}
+    for scene in ep.scenes:
+        if not scene.clip_path:
+            continue
+        clip = ep_dir / scene.clip_path
+        if (
+            Path(scene.clip_path).is_absolute()
+            or clip.is_symlink()
+            or not clip.is_file()
+            or not clip.stat().st_size
+            or not clip.resolve().is_relative_to(ep_dir.resolve())
+        ):
+            continue
+        with clip.open("rb") as fh:
+            if fh.read(8)[4:] != b"ftyp":
+                continue
+        out = qc_dir / f"qc_s{scene.idx:03d}.jpg"
+        argv = [
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-i", str(clip),
+            "-vf", vf,
+            "-frames:v", "1",
+            "-q:v", "4",
+            str(out),
+        ]
+        if ctx is not None:
+            ctx.run(argv, timeout=60)
+        else:
+            subprocess.run(argv, check=True, capture_output=True, text=True, timeout=60)
+        if out.is_file() and out.stat().st_size:
+            sheets[f"s{scene.idx:03d}"] = out.as_posix()
+    return sheets
+
+
+def primary_edit(ctx, ep, clips, work, *, prepared=None):
+    segments, master, cues = prepared or prepare_short(ctx, ep, clips, work)
+    qc_sheets = build_clip_qc_sheets(ep, ctx.folder, ctx=ctx)
     codex, flags = tools(ctx.root, ctx.folder)
     cli = [
         "--no-daemon", "-a", "never", "exec", "--ignore-user-config",
@@ -167,9 +263,17 @@ def primary_edit(ctx, ep, clips, work):
                 "audioSampleRate": 48000,
             },
         },
-        "media": [[p.as_posix(), s.duration_sec] for p, s in zip(clips, ep.scenes, strict=True)],
-        "narration": (ctx.folder / "audio/narration.wav").as_posix(),
+        "picture_segments": [
+            {
+                "path": segment.path.as_posix(), "frames": segment.frames,
+                "transition": segment.transition, "scene_idx": segment.scene_idx,
+            }
+            for segment in segments
+        ],
+        "narration": master.as_posix(),
+        "sound_cues_in_narration_mix": cues,
         "blender_plates_by_shot": plates,
+        "clip_qc_sheets": qc_sheets,
         "render_name": "delivery",
         "interchange_name": "editable",
     }
@@ -187,15 +291,23 @@ def primary_edit(ctx, ep, clips, work):
           "discover image.imageSize via command_list (compact: true, id filter), resize via "
           "command_run, inspect via render_preview and export the JPEG via doc_export. "
           "An optional thumbnail error must not block the edit. Use any authored Blender plate "
-          "as a brief cutaway within its shot, preserving overall shot and narration duration.\n"
+          "as a brief cutaway within the body with the matching scene_idx, preserving shot "
+          "and narration duration. "
+          "Keep Blender plates out of the prepared transition bridges. "
+          "If clip_qc_sheets are supplied, inspect every qc_s00N.jpg before assembling the "
+          "timeline, trim any broken/glitched timestamp window, and bridge the gap with a "
+          "subtle 1.00->1.06 zoom/hold on keyframe_00N.png or clean speed-match so narration "
+          "duration stays exact.\n"
         + json.dumps(inputs)
         + "\nAt project_create pass the whole project_create object above including nested "
           "settings. Defaults are landscape and are invalid. Use project_get to verify the "
           "actual width=1080, height=1920 and fps=24/1 before importing. "
-          "Scale-to-fill and center-crop every clip (such as 704x1280 Wan clips) to fill "
-          "1080x1920 edge-to-edge (force_original_aspect_ratio=increase,crop=1080:1920); "
-          "do not letterbox or pillarbox with black bars. "
-          "Render and verify a clean cut before adding any caption overlays. "
+          "Use the picture_segments frame counts without rounding or trimming them again. "
+          "Import and place the processed picture and transition clips in the supplied order with "
+          "no gaps or overlaps. Scale-to-fill any Blender cutaway to 1080x1920. "
+          "The supplied narration mix already carries the authored room tone and ducked spot effects. "
+          "Place the mix once at frame zero at unity gain. "
+          "Render and verify the assembled picture and mix before adding any caption overlays. "
           "Then use caption_edit for all these cues and export both editable files. "
           "The runner burns delivery captions separately.\n"
         + cues,
@@ -203,6 +315,7 @@ def primary_edit(ctx, ep, clips, work):
     )
     if not use_helium:
         try:
+            ctx.gpu.wait_free()
             ctx.run(
                 [codex, *cli, "-C", ctx.folder, *flags, "-"], cwd=ctx.folder,
                 stdin=prompt, timeout=min(900, max(1, ctx.remaining() - 120)),
@@ -231,6 +344,7 @@ def primary_edit(ctx, ep, clips, work):
         or settings["fps"] != {"numerator": 24, "denominator": 1}
     ):
         raise ValueError("Kdenlive project is not vertical 1080p at 24 fps")
+    check_project_media(project_data, segments, master)
     captions = project_data["captions"]
     expected_words = [
         " ".join(block.splitlines()[2:]).strip()
@@ -258,11 +372,12 @@ def run(ctx, ep, *, smoke=False):
     candidate = work / "final.mp4"
     expected = sum(s.duration_sec for s in ep.scenes)
     minimum = 0.1 if smoke else 15
+    prepared = prepare_short(ctx, ep, clips, work)
     backend, editor_backend, failure = "kdenlive", "codex_astra", None
     try:
         if ctx.remaining() <= 120 and not smoke:
             raise TimeoutError("Time reserved for fallback")
-        rendered, editor_backend = primary_edit(ctx, ep, clips, work)
+        rendered, editor_backend = primary_edit(ctx, ep, clips, work, prepared=prepared)
         ctx.gpu.wait_free()
         probe_export(ctx, rendered, min_duration=minimum)
         burn_captions(ctx, rendered, candidate)
@@ -278,7 +393,7 @@ def run(ctx, ep, *, smoke=False):
         ctx.gpu.wait_free()
         backend, editor_backend, failure = "ffmpeg", "ffmpeg", type(exc).__name__
         candidate = work / "fallback.mp4"
-        assemble_fallback(ctx, ep, clips, work, candidate)
+        assemble_fallback(ctx, ep, clips, work, candidate, prepared=prepared)
         duration = probe_export(ctx, candidate)
         if abs(duration - expected) > 0.1:
             raise ValueError("FFmpeg export differs from narration length")

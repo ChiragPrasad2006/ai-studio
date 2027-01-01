@@ -45,13 +45,21 @@ def test_narration_clips_and_word_timing(tmp_path, monkeypatch):
             ]
         }
 
+    def polish(source, destination, *, final, slot_seconds):
+        with media_audio.wave.open(str(source), "rb") as stream:
+            rate = stream.getframerate()
+            pcm = stream.readframes(stream.getnframes())
+        media_audio.write_wav(destination, rate, pcm + bytes(rate if final else 0))
+
+    monkeypatch.setattr(media_audio, "trim_speech", lambda *_: None)
+    monkeypatch.setattr(media_audio, "polish_scene", polish)
     monkeypatch.setattr(tts, "_synthesize_qwen3", speech)
     monkeypatch.setattr(tts, "_run_faster_whisper_word_timings", fake_whisper)
     lines = {1: "[tone: dry, brisk pace] Hello [pause]", 2: "[gasp] there"}
     media_audio.generate(tmp_path, lines)
     media_audio.captions(tmp_path, lines)
     assert captured_prompts == ["Hello there"]
-    assert (tmp_path / "narration.wav").stat().st_size == 44 + 48000 * 2.76
+    assert (tmp_path / "narration.wav").stat().st_size == 44 + 48000 * 3.26
     assert (tmp_path / "words.srt").read_text().splitlines() == [
         "1",
         "00:00:00,000 --> 00:00:00,900",
@@ -65,7 +73,9 @@ def test_narration_clips_and_word_timing(tmp_path, monkeypatch):
 
 def test_audio_gate_and_probe(tmp_path):
     ctx = SimpleNamespace(folder=tmp_path, root=tmp_path, gpu=Mock(), check=Mock())
-    ep = SimpleNamespace(scenes=[SimpleNamespace(idx=1, voice_line="Test")])
+    ep = SimpleNamespace(
+        story_lane="verified_case", scenes=[SimpleNamespace(idx=1, voice_line="Test")]
+    )
     ctx.gpu.wait_free.side_effect = RuntimeError("occupied")
     ctx.run = Mock()
     with pytest.raises(RuntimeError, match="occupied"):
@@ -111,11 +121,12 @@ def test_whisper_prompt_strips_stage_tags(tmp_path):
     written = []
     ctx = SimpleNamespace(folder=tmp_path, root=tmp_path, gpu=Mock(), check=Mock())
     ep = SimpleNamespace(
+        story_lane="verified_case",
         scenes=[
             SimpleNamespace(
-                idx=1, voice_line="[tone: dry] Leo forgot the calendar. [pause]"
+                idx=1, voice_line="[tone: dry] In 1872, Leo forgot the calendar. [pause]"
             )
-        ]
+        ],
     )
 
     def run(argv, **kwargs):
@@ -131,7 +142,7 @@ def test_whisper_prompt_strips_stage_tags(tmp_path):
 
     ctx.run = Mock(side_effect=run)
     media.audio(ctx, ep)
-    assert written == ["Leo forgot the calendar."]
+    assert written == ["In 1872, Leo forgot the calendar."]
 
 
 @pytest.mark.parametrize("duration", [0.45, 1.025, 4.774, 8.1])

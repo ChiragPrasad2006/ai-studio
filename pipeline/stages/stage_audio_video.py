@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 import psutil
 
 from pipeline.runtime import StageError, save
+from workers.voice_audio import MISSING_ANCHOR_WARNING, OMNI_SCENE_SEC
 
 MAX_WAN_FRAMES = 121
 WAN_SIZE = (704, 1280)
@@ -75,19 +76,30 @@ def audio(ctx, ep):
         work = Path(tmp)
         lines = {s.idx: s.voice_line for s in ep.scenes}
         (work / "input.json").write_text(json.dumps(lines), encoding="utf-8")
+        if ep.story_lane == "original_format":
+            (work / "layout.json").write_text(
+                json.dumps({"scene_slot": OMNI_SCENE_SEC}), encoding="utf-8"
+            )
         whisper_prompt = build_whisper_prompt(s.voice_line for s in ep.scenes)
         (work / "whisper_prompt.txt").write_text(whisper_prompt, encoding="utf-8")
         ctx.gpu.wait_free()
-        ctx.run(
+        worker_output = ctx.run(
             [sys.executable, "-m", "pipeline.stages.media_audio", str(work)],
             cwd=ctx.root,
         )
+        if MISSING_ANCHOR_WARNING in worker_output.splitlines():
+            print(f"WARNING: {MISSING_ANCHOR_WARNING}", file=sys.stderr)
         ctx.gpu.wait_free()
         durations = {}
         for scene in ep.scenes:
             name = f"s{scene.idx:03d}.wav"
             durations[scene.idx] = probe(ctx, work / name, "audio")
         total = probe(ctx, work / "narration.wav", "audio")
+        if ep.story_lane == "original_format" and (
+            not 50 <= total <= 60
+            or any(abs(duration - OMNI_SCENE_SEC) > 0.001 for duration in durations.values())
+        ):
+            raise StageError("DURATION_OUT_OF_RANGE", "Omni needs five or six ten-second scenes")
         if abs(total - sum(durations.values())) > 0.001:
             raise ValueError("Narration and scene durations disagree")
         if not (work / "words.srt").read_text(encoding="utf-8").strip():

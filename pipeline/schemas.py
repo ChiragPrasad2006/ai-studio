@@ -12,6 +12,7 @@ Stage = Literal[
     "RESEARCH_DONE",
     "SCRIPT_DONE",
     "ASSETS_DONE",
+    "AWAIT_ASSET_CLEANUP",
     "AUDIO_DONE",
     "VIDEO_DONE",
     "EDIT_DONE",
@@ -115,6 +116,10 @@ class Episode(Record):
     dry_run: bool = False
     stage: Stage = "INIT"
     story_lane: Lane = "verified_case"
+    series_slug: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")
+    part_idx: int = Field(default=1, ge=1)
+    total_parts: int = Field(default=1, ge=1)
+
     seed_id: str = ""
     reason_code: str = ""
     topics_verified: list[Topic] = []
@@ -134,3 +139,11 @@ class Episode(Record):
     publishing: dict[
         Literal["instagram", "youtube"], Literal["IN_PROGRESS", "CONFIRMED"]
     ] = {}
+
+    @model_validator(mode="after")
+    def validate_series(self):
+        if self.part_idx > self.total_parts or (not self.series_slug and self.total_parts != 1):
+            raise ValueError("Invalid series numbering")
+        if self.series_slug and self.story_lane != "verified_case":
+            raise ValueError("Only verified cases can be serialized")
+        return self
