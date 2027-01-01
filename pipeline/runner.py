@@ -69,7 +69,12 @@ def execute(ctx, ep, stage, *, smoke=False):
             assets.rename(ctx.folder / f"superseded-assets-{time.time_ns()}")
         assets.mkdir(exist_ok=True)
         (assets / "marker").write_text(ep.gemini_marker)
-        stage_gemini_assets.run(ctx, ep)
+        try:
+            stage_gemini_assets.run(ctx, ep)
+        except Cutoff:
+            stage_gemini_script.close_gemini()
+            raise
+        stage_gemini_script.close_gemini()
         ctx.gpu.release_llm()
     elif stage in ("AUDIO_DONE", "VIDEO_DONE", "EDIT_DONE"):
         total_sec = sum(s.duration_sec for s in ep.scenes)

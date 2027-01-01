@@ -1,12 +1,18 @@
 """Gemini conversation and schema-checked local Qwen repair."""
 
+import ctypes
+from ctypes import wintypes
 import json
+import os
+import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
+import psutil
 from pydantic import ValidationError
 
 from pipeline.schemas import Script
@@ -27,6 +33,113 @@ CREATE_IMAGE_ITEM = "Create image"
 DESELECT_IMAGES = "Deselect Images"
 
 
+def _gemini_dir():
+    local = os.environ.get("LOCALAPPDATA")
+    return (Path(local) / "Google/Gemini").resolve() if local else None
+
+
+def _gemini_procs(root):
+    procs = []
+    for proc in psutil.process_iter(["pid", "exe"]):
+        try:
+            exe = proc.info.get("exe")
+            if exe and Path(exe).resolve().is_relative_to(root):
+                procs.append(proc)
+        except (psutil.Error, OSError, ValueError):
+            continue
+    return procs
+
+
+def _gemini_hwnds(root, *, title=None, visible_only=False):
+    user32 = ctypes.windll.user32
+    pids = {p.pid for p in _gemini_procs(root)}
+    if not pids:
+        return []
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        if visible_only and not user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value not in pids:
+            return True
+        if title is not None:
+            length = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if buf.value != title:
+                return True
+        found.append(hwnd)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return found
+
+
+def launch_gemini(ctx, timeout=30):
+    """Launch or restore the installed Gemini desktop app and focus its window."""
+    root = _gemini_dir()
+    if not root or not root.is_dir():
+        raise UIError("Gemini desktop app is not installed")
+    hits = _gemini_hwnds(root, title="Gemini", visible_only=True)
+    if not hits:
+        exe = root / "Gemini.exe"
+        if exe.is_symlink() or not exe.is_file() or not exe.resolve().is_relative_to(root):
+            raise UIError("Gemini desktop app is not installed")
+        ctx.check()
+        subprocess.Popen(
+            [str(exe)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        end = time.monotonic() + timeout
+        while not hits:
+            ctx.check()
+            if time.monotonic() >= end:
+                raise UIError("Gemini window did not appear")
+            time.sleep(min(0.5, ctx.remaining()))
+            hits = _gemini_hwnds(root, title="Gemini", visible_only=True)
+    user32 = ctypes.windll.user32
+    hwnd = hits[0]
+    user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+    user32.SetForegroundWindow(hwnd)
+    return hwnd
+
+
+def close_gemini(timeout=3.0):
+    """Close Gemini gracefully, then terminate tray and helper processes under Google/Gemini."""
+    root = _gemini_dir()
+    if not root or not root.is_dir():
+        return 0
+    procs = _gemini_procs(root)
+    if not procs:
+        return 0
+    seen = {p.pid for p in procs}
+    user32 = ctypes.windll.user32
+    for hwnd in _gemini_hwnds(root):
+        user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+    psutil.wait_procs(procs, timeout=timeout)
+    remaining = _gemini_procs(root)
+    seen.update(p.pid for p in remaining)
+    for proc in remaining:
+        try:
+            proc.terminate()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(remaining, timeout=timeout)
+    for proc in alive:
+        try:
+            proc.kill()
+        except psutil.Error:
+            pass
+    return len(seen)
+
+
 class GeminiUIAdapter:
     def __init__(self, ui):
         self.ui = ui
@@ -34,6 +147,7 @@ class GeminiUIAdapter:
     @classmethod
     @contextmanager
     def open(cls, ctx, stage="script"):
+        launch_gemini(ctx)
         with desktop(ctx, "Gemini", stage=stage) as ui:
             yield cls(ui)
 
@@ -134,6 +248,10 @@ class GeminiUIAdapter:
         )
 
     def script(self, prompt):
+        self.ui.wait(
+            lambda view: any(c.name == COMPOSER for c in view.controls),
+            timeout=30,
+        )
         self.select(NEON)
         if any(c.name == COPY and c.role == "button" for c in self.ui.snapshot().controls):
             raise UIError("Start with an empty Gemini conversation")

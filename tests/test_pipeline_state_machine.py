@@ -622,14 +622,20 @@ def test_live_contract_with_offline_adapters(tmp_path, monkeypatch):
         return fake
 
     monkeypatch.setattr(runner.stage_gemini_assets, "run", fixture("ASSETS_DONE"))
+    monkeypatch.setattr(
+        runner.stage_gemini_script,
+        "close_gemini",
+        lambda: events.append("close_gemini"),
+    )
     monkeypatch.setattr(runner.stage_audio_video, "audio", fixture("AUDIO_DONE"))
     monkeypatch.setattr(runner.stage_audio_video, "video", fixture("VIDEO_DONE"))
     monkeypatch.setattr(resolve, "run", fixture("EDIT_DONE"))
     adapter = Mock()
     monkeypatch.setattr(review, "PublisherAdapter", adapter)
     runner.drive(ctx, ep)
-    assert events[-6:] == [
+    assert events[-7:] == [
         "ASSETS_DONE",
+        "close_gemini",
         "unload",
         "AUDIO_DONE",
         "VIDEO_DONE",

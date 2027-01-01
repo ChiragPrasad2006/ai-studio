@@ -422,3 +422,54 @@ def test_gemini_transient_error_retries_once_then_fails(tmp_path, monkeypatch):
     with pytest.raises(UIError, match="transient generation error"):
         assets.generate(gemini, target, "Scene 2")
     assert gemini.submit.call_count == 2
+
+
+def test_gemini_launch_and_close_tray_cleanup(tmp_path, monkeypatch):
+    from pipeline.stages import stage_gemini_script as script
+
+    gemini_dir = tmp_path / "Google/Gemini"
+    gemini_dir.mkdir(parents=True)
+    exe = gemini_dir / "Gemini.exe"
+    exe.write_bytes(b"stub")
+    other_exe = tmp_path / "Other/chrome.exe"
+    other_exe.parent.mkdir(parents=True)
+    other_exe.write_bytes(b"other")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    user32 = Mock()
+    monkeypatch.setattr(script.ctypes, "windll", SimpleNamespace(user32=user32))
+    monkeypatch.setattr(script.time, "sleep", lambda _: None)
+
+    ctx = Mock()
+    ctx.remaining.return_value = 30
+    popen = Mock()
+    monkeypatch.setattr(script.subprocess, "Popen", popen)
+    hwnd_seq = iter([[], [101], [202]])
+    monkeypatch.setattr(script, "_gemini_hwnds", lambda *a, **kw: next(hwnd_seq))
+
+    assert script.launch_gemini(ctx) == 101
+    popen.assert_called_once()
+    assert popen.call_args.args[0] == [str(exe)]
+    user32.ShowWindow.assert_called_with(101, 3)
+    user32.SetForegroundWindow.assert_called_with(101)
+
+    # Already visible window skips launching again.
+    assert script.launch_gemini(ctx) == 202
+    assert popen.call_count == 1
+
+    # close_gemini targets only processes under Google/Gemini (including tray helpers)
+    # and never touches unrelated executables.
+    main_proc = Mock(pid=10, info={"pid": 10, "exe": str(exe)})
+    tray_proc = Mock(pid=11, info={"pid": 11, "exe": str(gemini_dir / "app-1/GeminiAppLauncher.exe")})
+    other_proc = Mock(pid=99, info={"pid": 99, "exe": str(other_exe)})
+    monkeypatch.setattr(script.psutil, "process_iter", lambda attrs: [main_proc, tray_proc, other_proc])
+    monkeypatch.setattr(script, "_gemini_hwnds", lambda *a, **kw: [101])
+    monkeypatch.setattr(script.psutil, "wait_procs", lambda procs, timeout: ([], procs))
+    assert script.close_gemini(timeout=0.1) == 2
+    user32.PostMessageW.assert_called_once_with(101, 0x0010, 0, 0)
+    main_proc.terminate.assert_called_once()
+    tray_proc.terminate.assert_called_once()
+    main_proc.kill.assert_called_once()
+    tray_proc.kill.assert_called_once()
+    other_proc.terminate.assert_not_called()
+    other_proc.kill.assert_not_called()
