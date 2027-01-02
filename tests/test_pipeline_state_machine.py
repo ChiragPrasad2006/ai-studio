@@ -345,7 +345,7 @@ def test_kdenlive_editor_failover(tmp_path, monkeypatch, route):
             )
 
     ctx.run.side_effect = invoke
-    resolve.run(ctx, ep)
+    resolve.run(ctx, ep, allow_ffmpeg_fallback=True)
     assert ep.duration_sec == 20 and ctx.gpu.wait_free.call_count >= 2
     (receipt,) = (tmp_path / "exports").glob("*/edit-result.json")
     backend = {

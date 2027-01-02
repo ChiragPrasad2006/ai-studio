@@ -78,7 +78,7 @@ def test_generic_beats_still_vary_by_lane():
     from pipeline.assembly import short_beats
 
     scenes = [SimpleNamespace(phase="Scene", duration_sec=3)] * 4
-    for lane, style in [("verified_case", "dissolve"), ("original_format", "smoothleft")]:
+    for lane, style in [("verified_case", "fadeblack"), ("original_format", "smoothleft")]:
         beats = list(short_beats(scenes, [], lane))
         assert [beat.transition for beat in beats[1:]] == ["fade", style, "fade"]
 
@@ -129,7 +129,7 @@ def test_short_uses_pacing_specific_transitions_and_timed_ducked_spots(tmp_path)
     assert editor.probe_export(ctx, target, min_duration=0.1) == pytest.approx(duration, abs=0.05)
     picture, _, staged_cues = prepared
     assert [s.transition for s in picture if s.transition] == [
-        "dissolve", "fadeblack", "smoothleft", "slideleft", "fade",
+        "fadeblack", "fadeblack", "smoothleft", "slideleft", "fade",
     ]
     assert all(s.frames == 6 for s in picture if s.transition)
     assert sum(segment.frames for segment in picture) == 24 * duration
@@ -137,8 +137,9 @@ def test_short_uses_pacing_specific_transitions_and_timed_ducked_spots(tmp_path)
     filters = "\n".join(command[index + 1] for command in ctx.commands
                         for index, item in enumerate(command[:-1])
                         if item in {"-filter_complex", "-vf"})
-    for style in ("fade", "dissolve", "fadeblack", "smoothleft", "slideleft"):
+    for style in ("fade", "fadeblack", "smoothleft", "slideleft"):
         assert f"xfade=transition={style}:duration=0.25" in filters
+    assert "xfade=transition=dissolve" not in filters
     for effect in (
         "vignette=", "noise=", "1+0.04", "1+0.06", "colorbalance=", "sidechaincompress=",
         "ns=3840", "volume=-24dB", "volume=-16dB", "adelay=204000S", "afade=t=out:st=5.500",

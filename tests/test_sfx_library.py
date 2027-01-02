@@ -129,10 +129,25 @@ def test_caption_beats_and_lane_selection(ctx, monkeypatch):
     ])
     monkeypatch.setattr(sfx, "sound", lambda ctx, name, until: ctx.root / f"{name}.wav")
     cues = sfx.cues_for(ctx, ep)
-    assert [(x["name"], x["start"], x["gain_db"]) for x in cues] == [
-        ("harbor", 0, -24), ("whoosh", 0, -16), ("gavel", 5.52, -16), ("paper", 10, -16)
-    ]
+    beds = [(x["name"], x["start"], x["gain_db"]) for x in cues if x["kind"] == "bed"]
+    spots = [(x["name"], x["start"], x["gain_db"]) for x in cues if x["kind"] == "spot"]
+    assert beds[0] == ("harbor", 0, -24)
+    assert all(-26 <= g <= -22 for _, _, g in beds)
+    assert all(-10 <= g <= -6 for _, _, g in spots)
+    assert ("gavel", 5.52, -8) in spots
+    assert any(name == "paper" for name, _, _ in spots)
+
     ep.story_lane = "original_format"
-    ep.scenes[0].motion_prompt = "Town"
-    ep.scenes[1].voice_line = "A punchline"
-    assert [cue["name"] for cue in sfx.cues_for(ctx, ep)] == ["town", "pop", "paper"]
+    ep.scenes = [
+        SimpleNamespace(phase="Static", motion_prompt="town clock tower", voice_line="Seven minutes fast.", duration_sec=5),
+        SimpleNamespace(phase="Twist", motion_prompt="sparks wrench", voice_line="Gears violently shove.", duration_sec=5),
+        SimpleNamespace(phase="Cliffhanger", motion_prompt="streetlamp dies", voice_line="Massive footsteps shake.", duration_sec=5),
+    ]
+    cues_of = sfx.cues_for(ctx, ep)
+    names_of = [c["name"] for c in cues_of]
+    assert "town" in names_of
+    assert "tension_drone" in names_of
+    assert "pop" not in names_of
+    spot_names = [c["name"] for c in cues_of if c["kind"] == "spot"]
+    assert any(n in spot_names for n in ("sparks", "metal_clang", "power_down", "sub_drop"))
+    assert all(spot_names.count(n) <= sfx.MAX_SPOT_REPEATS for n in set(spot_names))
